@@ -1,0 +1,61 @@
+# A typed fan-out: one agent call per crate, each asked for a single JSON
+# object. `output_type` turns the replies into records, and the run reports
+# what became of every item: rows kept, rows dropped, no JSON, or a failed call.
+#
+# Run it for real (bills the `claude` CLI login; no API key needed):
+#   flux run examples/typed-fan-out.toml
+# Or run the same file against a scripted model, offline and free:
+#   cargo run --example typed_fan_out
+
+[workflow]
+name = "typed-fan-out"
+description = "Profiles four Rust crates as JSON records, one call each, then summarizes them."
+output_dir = "typed-fan-out"
+
+[budget]
+# Agent steps bill the CLI's own login, so this cap is never drawn on here.
+max_usd = 0.50
+
+[[steps]]
+id = "profile"
+provider = "claude-code"
+# The scripted example answers for these four names; change both together.
+parallel_items = ["serde", "tokio", "clap", "rayon"]
+# Promotes each reply's JSON to rows; `record` accepts any JSON object.
+output_type = "record"
+# An estimate for `flux explain`; a CLI login is never pre-charged.
+cost_per_call_usd = 0.05
+# The scripted example finds its item on the "Crate:" line, so keep that line.
+prompt = """
+Profile one Rust crate from what you already know. Do not search the web or
+use any other tool.
+
+Crate: {{ item }}
+
+Reply with one JSON object and nothing else. Your whole reply must start with
+{ and end with }: no sentence before or after it, no markdown, no code fence.
+Use exactly these two keys, both strings:
+
+{"crate": "{{ item }}", "purpose": "<one sentence on what the crate is for>"}
+
+If you do not know the crate, still reply with the object and set "purpose"
+to "unknown".
+"""
+
+[[steps]]
+id = "summary"
+provider = "claude-code"
+depends_on = ["profile"]
+cost_per_call_usd = 0.05
+prompt = """
+These profiles of Rust crates were gathered one call per crate. A crate whose
+call failed, or whose reply had no usable JSON, is missing from them.
+
+{{ profile.output }}
+
+In under 120 words, say what each profiled crate is for and when you would
+reach for it. Mention only the crates profiled above.
+"""
+
+[output]
+step = "summary"
