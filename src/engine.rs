@@ -8,13 +8,16 @@
 //! (`max_concurrent`, default 3). Note that the number of steps in a wave is
 //! *not* bounded — a wide graph fires every step in the wave at once.
 //!
-//! Failures are handled by graceful skip: if a branch fails after retries, the
-//! engine records the failure and continues so that downstream synthesis steps
-//! can still run over the surviving outputs. Cost is charged to the shared
-//! [`crate::cost::BudgetTracker`] as work completes, and the run aborts once the
-//! budget ceiling is crossed.
+//! Failures are handled by graceful skip: if a branch fails (API calls are
+//! retried first), the engine records the failure and continues so that
+//! downstream synthesis steps can still run over the surviving outputs. What
+//! became of each item of an agent or API fan-out is kept on the step's result
+//! as a [`Branch`], so a lost item is never silent. Cost is charged to the
+//! shared [`crate::cost::BudgetTracker`] as work completes, and the run aborts
+//! once the budget ceiling is crossed.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -83,10 +86,16 @@ pub struct StepResult {
     pub output_tokens: u32,
     pub cost_usd: f64,
     pub duration: Duration,
+    /// One entry per item, in item order, when an agent or API step fans out.
+    /// Empty otherwise: plain HTTP and MCP fan-outs keep per-item status in their rows.
+    pub branches: Vec<Branch>,
 }
 
 /// Characters of step output kept in a run artifact file.
 const ARTIFACT_OUTPUT_CAP: usize = 200_000;
+
+/// Characters of an item label, reply or error shown where one line is wanted.
+const ONE_LINE_CAP: usize = 200;
 
 impl StepResult {
     /// The prose form of this step's output, for run artifacts and assertions.
@@ -94,7 +103,7 @@ impl StepResult {
         self.output.as_prompt_text()
     }
 
-    /// The per-step debug artifact: prompt, output, and cost/timing metadata.
+    /// The per-step debug artifact: cost/timing metadata, branch outcomes, prompt, and output.
     ///
     /// Output is capped: a fetch step can hold hundreds of megabytes of JSON,
     /// and a debug file that size helps nobody.
@@ -108,8 +117,19 @@ impl StepResult {
             ),
             None => full,
         };
+        // Omitted for a step with no branches, so its file reads exactly as before.
+        let branches = if self.branches.is_empty() {
+            String::new()
+        } else {
+            let lines: String = self
+                .branches
+                .iter()
+                .map(|b| format!("- `{}`: {}\n", one_line(&b.item), b.outcome))
+                .collect();
+            format!("## Branches\n\n{lines}\n")
+        };
         format!(
-            "# {id}\n\nModel: `{model}`  \nTokens: {input_t} in / {output_t} out  \nCost: ${cost:.4}  \nDuration: {dur:.1}s\n\n## Prompt\n\n{prompt}\n\n## Output\n\n{output}\n",
+            "# {id}\n\nModel: `{model}`  \nTokens: {input_t} in / {output_t} out  \nCost: ${cost:.4}  \nDuration: {dur:.1}s\n\n{branches}## Prompt\n\n{prompt}\n\n## Output\n\n{output}\n",
             id = self.id,
             model = self.model,
             input_t = self.input_tokens,
@@ -119,6 +139,129 @@ impl StepResult {
             prompt = self.prompt,
             output = output,
         )
+    }
+
+    /// This step's row in the run summary's branch table, or `None` if it has no branches.
+    pub(crate) fn branch_summary_row(&self) -> Option<String> {
+        if self.branches.is_empty() {
+            return None;
+        }
+        let tally = BranchTally::of(&self.branches);
+        Some(format!(
+            "| {} | {} | {} | {} | {} | {} |\n",
+            self.id,
+            self.branches.len(),
+            tally.failed,
+            tally.unparsed,
+            tally.rows_kept,
+            tally.rows_dropped,
+        ))
+    }
+
+    /// One line naming what a fan-out lost, or `None` when every item came through whole.
+    pub(crate) fn branch_warning(&self) -> Option<String> {
+        let tally = BranchTally::of(&self.branches);
+        let mut losses = Vec::new();
+        if tally.failed > 0 {
+            losses.push(format!("{} failed", tally.failed));
+        }
+        if tally.unparsed > 0 {
+            losses.push(format!("{} unparsed", tally.unparsed));
+        }
+        if tally.rows_dropped > 0 {
+            losses.push(format!("{} dropped", plural(tally.rows_dropped, "row")));
+        }
+        if losses.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "step '{}' fanned out over {}: {}",
+            self.id,
+            plural(self.branches.len(), "item"),
+            losses.join(", ")
+        ))
+    }
+}
+
+/// How one item of a fan-out ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchOutcome {
+    /// The step declares no `output_type`, so the reply was kept as text.
+    Text,
+    /// The reply parsed as JSON: `kept` rows passed the schema, `dropped` rows failed it.
+    Rows { kept: usize, dropped: usize },
+    /// The step declares an `output_type` but the reply held no JSON. Carries the reply.
+    Unparsed(String),
+    /// The call failed. Carries the error message.
+    Failed(String),
+}
+
+// One line whatever the payload: an error can carry a whole stderr, a reply a whole page.
+impl fmt::Display for BranchOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text => write!(f, "kept as text"),
+            Self::Rows { kept, dropped: 0 } => write!(f, "{} kept", plural(*kept, "row")),
+            Self::Rows { kept, dropped } => {
+                write!(f, "{} kept, {dropped} dropped", plural(*kept, "row"))
+            }
+            Self::Unparsed(reply) => write!(f, "unparsed: {}", one_line(reply)),
+            Self::Failed(error) => write!(f, "failed: {}", one_line(error)),
+        }
+    }
+}
+
+/// One item of a fan-out and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Branch {
+    /// The item's label, as it appears in logs and `--- item ---` headers.
+    pub item: String,
+    pub outcome: BranchOutcome,
+}
+
+// A fan-out's outcomes added up once, so the log, the summary and the warning agree.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BranchTally {
+    failed: usize,
+    unparsed: usize,
+    rows_kept: usize,
+    rows_dropped: usize,
+}
+
+impl BranchTally {
+    fn of(branches: &[Branch]) -> Self {
+        let mut tally = Self::default();
+        for branch in branches {
+            // Exhaustive: a new outcome will not compile until it is counted here.
+            match &branch.outcome {
+                BranchOutcome::Text => {}
+                BranchOutcome::Rows { kept, dropped } => {
+                    tally.rows_kept += kept;
+                    tally.rows_dropped += dropped;
+                }
+                BranchOutcome::Unparsed(_) => tally.unparsed += 1,
+                BranchOutcome::Failed(_) => tally.failed += 1,
+            }
+        }
+        tally
+    }
+}
+
+// Cut by characters, not bytes: a byte slice that lands mid-character panics.
+fn one_line(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(ONE_LINE_CAP) {
+        Some((byte, _)) => format!("{}…", &flat[..byte]),
+        None => flat,
+    }
+}
+
+// "1 row" but "2 rows": a count reads wrong without it.
+fn plural(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
     }
 }
 
@@ -641,6 +784,7 @@ impl Engine {
             output_tokens: response.output_tokens,
             cost_usd: cost,
             duration,
+            branches: Vec::new(),
         })
     }
 
@@ -703,6 +847,7 @@ impl Engine {
             output_tokens: 0,
             cost_usd: cost,
             duration,
+            branches: Vec::new(),
         })
     }
 
@@ -805,18 +950,22 @@ impl Engine {
             );
         }
 
+        let schema = self.output_schema(step);
         let mut output_parts: Vec<String> = Vec::new();
         let mut row_parts: Vec<serde_json::Value> = Vec::new();
+        let mut branches: Vec<Branch> = Vec::new();
         let mut actual_cost = 0.0f64;
         for (item, result) in results {
             match result {
                 Ok(resp) => {
                     actual_cost += resp.cost_usd.unwrap_or(per_call);
-                    if step.output_type.is_some()
-                        && let Some(rows) = extract_json_rows(&resp.output)
-                    {
-                        row_parts.extend(rows);
-                    }
+                    let outcome = classify_reply(
+                        &step.id,
+                        &item,
+                        &resp.output,
+                        schema.as_ref(),
+                        &mut row_parts,
+                    );
                     info!(
                         step = %step.id,
                         item = %item,
@@ -825,10 +974,15 @@ impl Engine {
                         "agent call complete"
                     );
                     output_parts.push(format!("--- {} ---\n{}", item, resp.output));
+                    branches.push(Branch { item, outcome });
                 }
                 Err(e) => {
                     warn!(step = %step.id, item = %item, error = %e, "agent call failed, skipping");
                     output_parts.push(format!("--- {} ---\n[FAILED: {}]", item, e));
+                    branches.push(Branch {
+                        item,
+                        outcome: BranchOutcome::Failed(e.to_string()),
+                    });
                 }
             }
         }
@@ -844,10 +998,15 @@ impl Engine {
         let combined = output_parts.join("\n\n");
         let duration = step_start.elapsed();
         let provider_name = step.provider.as_deref().unwrap_or("agent");
+        let tally = BranchTally::of(&branches);
 
         info!(
             step = %step.id,
             items = n,
+            failed = tally.failed,
+            unparsed = tally.unparsed,
+            rows_kept = tally.rows_kept,
+            rows_dropped = tally.rows_dropped,
             cost_usd = format!("{:.4}", actual_cost),
             duration_secs = format!("{:.1}", duration.as_secs_f64()),
             "parallel fan-out complete"
@@ -857,11 +1016,12 @@ impl Engine {
             id: step.id.clone(),
             model: provider_name.to_string(),
             prompt: step.prompt.clone(),
-            output: fan_out_output(combined, &row_parts, self.output_schema(step)),
+            output: fan_out_output(&step.id, combined, &row_parts, schema),
             input_tokens: 0,
             output_tokens: 0,
             cost_usd: actual_cost,
             duration,
+            branches,
         })
     }
 
@@ -907,8 +1067,10 @@ impl Engine {
 
         let results = join_all(futures).await;
 
+        let schema = self.output_schema(step);
         let mut output_parts: Vec<String> = Vec::new();
         let mut row_parts: Vec<serde_json::Value> = Vec::new();
+        let mut branches: Vec<Branch> = Vec::new();
         let mut input_tokens = 0u32;
         let mut output_tokens = 0u32;
         let mut total_cost = 0.0f64;
@@ -923,20 +1085,27 @@ impl Engine {
                     );
                     input_tokens += resp.input_tokens;
                     output_tokens += resp.output_tokens;
-                    if step.output_type.is_some()
-                        && let Some(rows) = extract_json_rows(&resp.content)
-                    {
-                        row_parts.extend(rows);
-                    }
+                    let outcome = classify_reply(
+                        &step.id,
+                        &item,
+                        &resp.content,
+                        schema.as_ref(),
+                        &mut row_parts,
+                    );
                     output_parts.push(format!(
                         "--- {} ---\n{}",
                         item,
                         model_output(resp.content, &resp.sources, None).as_prompt_text()
                     ));
+                    branches.push(Branch { item, outcome });
                 }
                 Err(e) => {
                     warn!(step = %step.id, item = %item, error = %e, "api call failed, skipping");
                     output_parts.push(format!("--- {} ---\n[FAILED: {}]", item, e));
+                    branches.push(Branch {
+                        item,
+                        outcome: BranchOutcome::Failed(e.to_string()),
+                    });
                 }
             }
         }
@@ -952,8 +1121,14 @@ impl Engine {
 
         let combined = output_parts.join("\n\n");
         let duration = step_start.elapsed();
+        let tally = BranchTally::of(&branches);
         info!(
             step = %step.id,
+            items = branches.len(),
+            failed = tally.failed,
+            unparsed = tally.unparsed,
+            rows_kept = tally.rows_kept,
+            rows_dropped = tally.rows_dropped,
             input_tokens,
             output_tokens,
             cost_usd = format!("{:.4}", total_cost),
@@ -965,11 +1140,12 @@ impl Engine {
             id: step.id.clone(),
             model: step.model.clone(),
             prompt: step.prompt.clone(),
-            output: fan_out_output(combined, &row_parts, self.output_schema(step)),
+            output: fan_out_output(&step.id, combined, &row_parts, schema),
             input_tokens,
             output_tokens,
             cost_usd: total_cost,
             duration,
+            branches,
         })
     }
 }
@@ -979,14 +1155,50 @@ impl Engine {
 /// Falling back to prose matters: one branch returning garbage should not erase
 /// the branches that worked, and the synthesizer can still read the text form.
 fn fan_out_output(
+    step_id: &str,
     combined: String,
     rows: &[serde_json::Value],
     output_type: Option<Schema>,
 ) -> Artifact {
     match output_type {
         Some(schema) if !rows.is_empty() => Artifact::records(schema, rows.to_vec()),
-        _ => Artifact::text(combined),
+        Some(schema) => {
+            warn!(
+                step = %step_id,
+                schema = schema.name(),
+                "typed fan-out parsed no rows; passing its text downstream instead"
+            );
+            Artifact::text(combined)
+        }
+        None => Artifact::text(combined),
     }
+}
+
+/// Decides how one successful fan-out reply ended, adding the rows it parsed to `rows`.
+fn classify_reply(
+    step_id: &str,
+    item: &str,
+    reply: &str,
+    schema: Option<&Schema>,
+    rows: &mut Vec<serde_json::Value>,
+) -> BranchOutcome {
+    let Some(schema) = schema else {
+        return BranchOutcome::Text;
+    };
+    let Some(parsed) = extract_json_rows(reply) else {
+        warn!(
+            step = %step_id,
+            item = %item,
+            schema = schema.name(),
+            "fan-out reply held no JSON; this item adds no rows"
+        );
+        return BranchOutcome::Unparsed(reply.to_string());
+    };
+    // Only counted here: the drop and its log line happen once, in `fan_out_output`.
+    let kept = parsed.iter().filter(|row| schema.accepts(row)).count();
+    let dropped = parsed.len() - kept;
+    rows.extend(parsed);
+    BranchOutcome::Rows { kept, dropped }
 }
 
 /// Default in-flight requests for a fan-out, matching the LLM path.
@@ -1007,6 +1219,7 @@ fn empty_fan_out(step: &Step, schema: Option<Schema>, step_start: Instant) -> St
         output_tokens: 0,
         cost_usd: 0.0,
         duration: step_start.elapsed(),
+        branches: Vec::new(),
     }
 }
 
@@ -1021,6 +1234,7 @@ fn skipped_step(step: &Step, output: String, step_start: Instant) -> StepResult 
         output_tokens: 0,
         cost_usd: 0.0,
         duration: step_start.elapsed(),
+        branches: Vec::new(),
     }
 }
 
@@ -1042,6 +1256,7 @@ fn free_step(step: &Step, model: &str, output: Artifact, step_start: Instant) ->
         output_tokens: 0,
         cost_usd: 0.0,
         duration,
+        branches: Vec::new(),
     }
 }
 
@@ -1076,26 +1291,29 @@ fn model_output(content: String, sources: &[String], output_type: Option<Schema>
 
 // Accepts a bare array, a bare object, or either wrapped in a fenced block.
 fn extract_json_rows(content: &str) -> Option<Vec<serde_json::Value>> {
-    let candidates = last_fenced_block(content)
-        .into_iter()
-        .chain(std::iter::once(content.to_string()));
-
-    for candidate in candidates {
-        let trimmed = candidate.trim();
-        let start = trimmed.find(['[', '{'])?;
-        let end = trimmed.rfind([']', '}'])?;
-        if end <= start {
-            continue;
-        }
-        let slice = &trimmed[start..=end];
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(slice) {
-            return Some(match value {
-                serde_json::Value::Array(rows) => rows,
-                other => vec![other],
-            });
-        }
+    let Some(block) = last_fenced_block(content) else {
+        return json_rows_in(content);
+    };
+    // The fence first: it is the part of the reply the model marked as data.
+    if let Some(rows) = json_rows_in(&block) {
+        return Some(rows);
     }
-    None
+    // A fence without JSON: the rest counts only if it holds a record, not a stray `[1]`.
+    json_rows_in(content).filter(|rows| rows.iter().any(serde_json::Value::is_object))
+}
+
+// Here `?` means "no JSON in this text", which leaves the caller free to try another.
+fn json_rows_in(text: &str) -> Option<Vec<serde_json::Value>> {
+    let start = text.find(['[', '{'])?;
+    let end = text.rfind([']', '}'])?;
+    if end <= start {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&text[start..=end]).ok()?;
+    Some(match value {
+        serde_json::Value::Array(rows) => rows,
+        other => vec![other],
+    })
 }
 
 /// Resolves the units a fan-out step runs over.
@@ -1512,6 +1730,7 @@ mod tests {
 
     use crate::provider::{AgentResponse, CompletionResponse};
     use async_trait::async_trait;
+    use serde_json::json;
 
     struct MockLlm;
 
@@ -2149,5 +2368,450 @@ step = "only"
 
         assert!(err.to_string().contains("ANTHROPIC_API_KEY"), "{err}");
         assert_eq!(budget.spent_usd, 0.0);
+    }
+
+    // Turning a model's reply into rows, and recording what became of each fan-out item.
+
+    #[test]
+    fn json_rows_are_read_bare_fenced_or_inside_prose() {
+        let row = json!({"name": "a"});
+        assert_eq!(
+            extract_json_rows(r#"[{"name": "a"}, {"name": "b"}]"#),
+            Some(vec![row.clone(), json!({"name": "b"})])
+        );
+        // A bare object is one row.
+        assert_eq!(
+            extract_json_rows(r#"{"name": "a"}"#),
+            Some(vec![row.clone()])
+        );
+        // The bracket in the prose would break a whole-reply parse, so the fence must win.
+        assert_eq!(
+            extract_json_rows("Result [1 row]:\n```json\n[{\"name\": \"a\"}]\n```"),
+            Some(vec![row.clone()])
+        );
+        assert_eq!(
+            extract_json_rows("Here it is: {\"name\": \"a\"} Anything else?"),
+            Some(vec![row])
+        );
+    }
+
+    #[test]
+    fn a_reply_without_json_yields_no_rows() {
+        assert_eq!(extract_json_rows("No structured data was available."), None);
+        assert_eq!(extract_json_rows("} backwards {"), None);
+    }
+
+    // The old loop used `?`, which left the function at the fence and never tried the rest.
+    #[test]
+    fn a_fence_without_json_does_not_hide_json_elsewhere() {
+        let row = Some(vec![json!({"name": "a"})]);
+        assert_eq!(
+            extract_json_rows("{\"name\": \"a\"}\n\nInstall it with:\n```sh\ncargo add a\n```"),
+            row
+        );
+        assert_eq!(
+            extract_json_rows("{\"name\": \"a\"}\n```\nusage: tool [options\n```"),
+            row
+        );
+        // A citation marker in the prose is not data, so this reply stays unparsed.
+        assert_eq!(
+            extract_json_rows("Nothing found, see [1].\n```text\nno data\n```"),
+            None
+        );
+    }
+
+    // Replies by prompt, so one typed fan-out can hit every outcome except `Text`.
+    struct ScriptedAgent;
+
+    #[async_trait]
+    impl AgentProvider for ScriptedAgent {
+        async fn run(&self, request: AgentRequest) -> crate::Result<AgentResponse> {
+            let output = match request.task.as_str() {
+                "profile clean" => r#"{"name": "clean"}"#.to_string(),
+                "profile mixed" => {
+                    "Sure:\n```json\n[{\"name\": \"mixed\"}, \"stray\"]\n```".to_string()
+                }
+                "profile prose" => "No structured data, sorry.".to_string(),
+                "profile scalars" => "[1, 2]".to_string(),
+                "profile down" => return Err(FluxError::Agent("rate limited".into())),
+                other => format!("agent[{other}]"),
+            };
+            Ok(AgentResponse {
+                output,
+                duration: Duration::from_millis(1),
+                cost_usd: None,
+            })
+        }
+    }
+
+    // Fails a prompt that mentions "down" and answers "rows" with JSON, the rest with prose.
+    struct FlakyLlm;
+
+    #[async_trait]
+    impl LlmProvider for FlakyLlm {
+        async fn complete(&self, request: CompletionRequest) -> crate::Result<CompletionResponse> {
+            if request.prompt.contains("down") {
+                return Err(FluxError::Api("overloaded".into()));
+            }
+            let content = if request.prompt.contains("rows") {
+                r#"[{"name": "rows"}, 1]"#.to_string()
+            } else {
+                format!("researched[{}]", request.prompt)
+            };
+            Ok(CompletionResponse {
+                content,
+                sources: vec![],
+                input_tokens: 10,
+                output_tokens: 5,
+                web_search_requests: 0,
+            })
+        }
+    }
+
+    fn branch(item: &str, outcome: BranchOutcome) -> Branch {
+        Branch {
+            item: item.to_string(),
+            outcome,
+        }
+    }
+
+    // A typed agent fan-out over `items`, feeding a step that echoes the row count.
+    fn typed_fan_workflow(items: &str) -> WorkflowFile {
+        toml::from_str(&format!(
+            r#"
+[workflow]
+name = "t"
+[budget]
+max_usd = 5.0
+[[steps]]
+id = "fan"
+provider = "claude-code"
+cost_per_call_usd = 0.01
+prompt = "profile {{{{ item }}}}"
+parallel_items = {items}
+output_type = "record"
+[[steps]]
+id = "synth"
+provider = "claude-code"
+cost_per_call_usd = 0.01
+prompt = "combine {{{{ fan.count }}}}"
+depends_on = ["fan"]
+[output]
+step = "synth"
+"#
+        ))
+        .expect("test workflow TOML should parse")
+    }
+
+    #[tokio::test]
+    async fn typed_fan_out_records_one_outcome_per_item() {
+        let wf = typed_fan_workflow(r#"["clean", "mixed", "prose", "down"]"#);
+        let engine = new_agents_only(Arc::new(ScriptedAgent));
+        let mut budget = BudgetTracker::new(5.0);
+
+        let result = engine
+            .run(&wf, &HashMap::new(), &mut budget)
+            .await
+            .expect("lost items must not fail the run");
+
+        let fan = result.step_results.iter().find(|s| s.id == "fan").unwrap();
+        assert_eq!(
+            fan.branches,
+            vec![
+                branch(
+                    "clean",
+                    BranchOutcome::Rows {
+                        kept: 1,
+                        dropped: 0
+                    }
+                ),
+                branch(
+                    "mixed",
+                    BranchOutcome::Rows {
+                        kept: 1,
+                        dropped: 1
+                    }
+                ),
+                branch(
+                    "prose",
+                    BranchOutcome::Unparsed("No structured data, sorry.".into())
+                ),
+                branch(
+                    "down",
+                    BranchOutcome::Failed("agent error: rate limited".into())
+                ),
+            ]
+        );
+        // Only rows that passed the schema travel on: the stray string is gone.
+        assert_eq!(
+            fan.output.rows(),
+            vec![json!({"name": "clean"}), json!({"name": "mixed"})]
+        );
+        assert_eq!(result.output, "agent[combine 2]");
+        // A failed call adds no cost; an unparsed reply still does.
+        assert!((fan.cost_usd - 0.03).abs() < 1e-9, "got {}", fan.cost_usd);
+        // Three paid fan calls plus synth: the failed call's pre-charge came back.
+        assert!(
+            (budget.spent_usd - 0.04).abs() < 1e-9,
+            "got {}",
+            budget.spent_usd
+        );
+
+        let md = fan.to_markdown();
+        let block = "\n\n## Branches\n\n\
+                     - `clean`: 1 row kept\n\
+                     - `mixed`: 1 row kept, 1 dropped\n\
+                     - `prose`: unparsed: No structured data, sorry.\n\
+                     - `down`: failed: agent error: rate limited\n\n\
+                     ## Prompt\n";
+        assert!(md.contains(block), "{md}");
+        // A step that did not fan out must not grow an empty section.
+        let synth = result
+            .step_results
+            .iter()
+            .find(|s| s.id == "synth")
+            .unwrap();
+        assert!(synth.branches.is_empty());
+        assert!(!synth.to_markdown().contains("## Branches"));
+    }
+
+    // The API fan-out has its own loop, so its typed half needs its own test.
+    #[tokio::test]
+    async fn typed_api_fan_out_records_rows_unparsed_and_failed() {
+        let wf: WorkflowFile = toml::from_str(
+            r#"
+[workflow]
+name = "t"
+[budget]
+max_usd = 5.0
+[[steps]]
+id = "fan"
+prompt = "look into {{ item }}"
+parallel_items = ["rows", "prose", "down"]
+output_type = "record"
+[output]
+step = "fan"
+"#,
+        )
+        .unwrap();
+        let engine = new_engine(Arc::new(FlakyLlm), Arc::new(MockAgent));
+        let mut budget = BudgetTracker::new(5.0);
+
+        let result = engine
+            .run(&wf, &HashMap::new(), &mut budget)
+            .await
+            .expect("lost items must not fail the run");
+
+        let fan = result.step_results.iter().find(|s| s.id == "fan").unwrap();
+        assert_eq!(
+            fan.branches,
+            vec![
+                branch(
+                    "rows",
+                    BranchOutcome::Rows {
+                        kept: 1,
+                        dropped: 1
+                    }
+                ),
+                branch(
+                    "prose",
+                    BranchOutcome::Unparsed("researched[look into prose]".into())
+                ),
+                branch(
+                    "down",
+                    BranchOutcome::Failed("API error: overloaded".into())
+                ),
+            ]
+        );
+        assert_eq!(fan.output.rows(), vec![json!({"name": "rows"})]);
+    }
+
+    #[tokio::test]
+    async fn untyped_fan_out_records_text_and_failed_branches() {
+        let wf: WorkflowFile = toml::from_str(
+            r#"
+[workflow]
+name = "t"
+[budget]
+max_usd = 5.0
+[[steps]]
+id = "fan"
+prompt = "look into {{ item }}"
+parallel_items = ["up", "down"]
+[output]
+step = "fan"
+"#,
+        )
+        .unwrap();
+        let engine = new_engine(Arc::new(FlakyLlm), Arc::new(MockAgent));
+        let mut budget = BudgetTracker::new(5.0);
+
+        let result = engine
+            .run(&wf, &HashMap::new(), &mut budget)
+            .await
+            .expect("a failed item must not fail the run");
+
+        let fan = result.step_results.iter().find(|s| s.id == "fan").unwrap();
+        assert_eq!(
+            fan.branches,
+            vec![
+                branch("up", BranchOutcome::Text),
+                branch(
+                    "down",
+                    BranchOutcome::Failed("API error: overloaded".into())
+                ),
+            ]
+        );
+        // The text still names the dead branch, which is what a synthesizer reads.
+        assert!(
+            fan.text()
+                .contains("--- down ---\n[FAILED: API error: overloaded]"),
+            "{}",
+            fan.text()
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_fan_out_that_parses_nothing_falls_back_to_text() {
+        let wf = typed_fan_workflow(r#"["prose", "down"]"#);
+        let engine = new_agents_only(Arc::new(ScriptedAgent));
+        let mut budget = BudgetTracker::new(5.0);
+
+        let result = engine.run(&wf, &HashMap::new(), &mut budget).await.unwrap();
+
+        let fan = result.step_results.iter().find(|s| s.id == "fan").unwrap();
+        assert_eq!(
+            fan.branches,
+            vec![
+                branch(
+                    "prose",
+                    BranchOutcome::Unparsed("No structured data, sorry.".into())
+                ),
+                branch(
+                    "down",
+                    BranchOutcome::Failed("agent error: rate limited".into())
+                ),
+            ]
+        );
+        // With no rows the replies travel on as text, failure note included.
+        assert!(
+            matches!(fan.output, Artifact::Text { .. }),
+            "{:?}",
+            fan.output
+        );
+        assert!(fan.text().contains("[FAILED: agent error: rate limited]"));
+        assert_eq!(result.output, "agent[combine 0]");
+    }
+
+    // Rows that parse but fail the schema still make the output Records, just empty ones.
+    #[tokio::test]
+    async fn typed_fan_out_whose_rows_all_fail_the_schema_stays_records() {
+        let wf = typed_fan_workflow(r#"["scalars"]"#);
+        let engine = new_agents_only(Arc::new(ScriptedAgent));
+        let mut budget = BudgetTracker::new(5.0);
+
+        let result = engine.run(&wf, &HashMap::new(), &mut budget).await.unwrap();
+
+        let fan = result.step_results.iter().find(|s| s.id == "fan").unwrap();
+        assert_eq!(
+            fan.branches,
+            vec![branch(
+                "scalars",
+                BranchOutcome::Rows {
+                    kept: 0,
+                    dropped: 2
+                }
+            )]
+        );
+        assert!(
+            matches!(fan.output, Artifact::Records { .. }),
+            "{:?}",
+            fan.output
+        );
+        assert!(fan.output.rows().is_empty());
+    }
+
+    #[test]
+    fn branch_outcomes_render_on_one_line() {
+        assert_eq!(BranchOutcome::Text.to_string(), "kept as text");
+        let rows = |kept, dropped| BranchOutcome::Rows { kept, dropped }.to_string();
+        assert_eq!(rows(2, 0), "2 rows kept");
+        assert_eq!(rows(1, 1), "1 row kept, 1 dropped");
+        assert_eq!(rows(0, 3), "0 rows kept, 3 dropped");
+        // An agent error can carry a whole stderr.
+        assert_eq!(
+            BranchOutcome::Failed("exit status 1:\n  Traceback\n\tboom".into()).to_string(),
+            "failed: exit status 1: Traceback boom"
+        );
+        // "€" is three bytes and the cap is not a multiple of three: a byte cut would panic.
+        assert_eq!(
+            BranchOutcome::Unparsed("€".repeat(ONE_LINE_CAP + 50)).to_string(),
+            format!("unparsed: {}…", "€".repeat(ONE_LINE_CAP))
+        );
+    }
+
+    #[test]
+    fn summary_row_and_warning_report_only_what_was_lost() {
+        let mut fan = free_step(
+            &step("id = \"fan\"\nprompt = \"p\""),
+            "m",
+            Artifact::text("t"),
+            Instant::now(),
+        );
+        // A step with no branches has nothing to report.
+        assert_eq!(fan.branch_summary_row(), None);
+        assert_eq!(fan.branch_warning(), None);
+
+        fan.branches = vec![
+            branch(
+                "a",
+                BranchOutcome::Rows {
+                    kept: 2,
+                    dropped: 0,
+                },
+            ),
+            branch("b", BranchOutcome::Text),
+        ];
+        assert_eq!(
+            fan.branch_summary_row().as_deref(),
+            Some("| fan | 2 | 0 | 0 | 2 | 0 |\n")
+        );
+        // A clean fan-out is counted but not warned about.
+        assert_eq!(fan.branch_warning(), None);
+
+        // Every count differs, so a swapped pair of fields cannot go unnoticed.
+        fan.branches = vec![
+            branch(
+                "a",
+                BranchOutcome::Rows {
+                    kept: 5,
+                    dropped: 3,
+                },
+            ),
+            branch("b", BranchOutcome::Unparsed("?".into())),
+            branch("c", BranchOutcome::Failed("x".into())),
+            branch("d", BranchOutcome::Failed("y".into())),
+        ];
+        assert_eq!(
+            fan.branch_summary_row().as_deref(),
+            Some("| fan | 4 | 2 | 1 | 5 | 3 |\n")
+        );
+        assert_eq!(
+            fan.branch_warning().as_deref(),
+            Some("step 'fan' fanned out over 4 items: 2 failed, 1 unparsed, 3 rows dropped")
+        );
+
+        // One kind of loss on its own, and the singular forms.
+        fan.branches = vec![branch(
+            "a",
+            BranchOutcome::Rows {
+                kept: 0,
+                dropped: 1,
+            },
+        )];
+        assert_eq!(
+            fan.branch_warning().as_deref(),
+            Some("step 'fan' fanned out over 1 item: 1 row dropped")
+        );
     }
 }

@@ -94,6 +94,13 @@ pub async fn run(args: &RunArgs, registry: Arc<Registry>) -> crate::Result<RunOu
 /// Reports where the output went and what the run cost.
 pub fn finish(args: &RunArgs, outcome: &RunOutcome) -> crate::Result<()> {
     let result = &outcome.result;
+    // First and on stderr: neither a failed write below nor a quiet log level may hide lost work.
+    for step in &result.step_results {
+        if let Some(warning) = step.branch_warning() {
+            eprintln!("warning: {warning}");
+        }
+    }
+
     if let Some(out_path) = &args.output {
         std::fs::write(out_path, &result.output)?;
         eprintln!("Output: {}", out_path.display());
@@ -227,15 +234,30 @@ fn write_run_artifacts(
         .collect();
 
     let summary = format!(
-        "# Run Summary\n\nWorkflow: **{name}**  \nTotal cost: **${cost:.4}**{notional}  \nDuration: **{dur:.1}s**\n\n## Steps\n\n| Step | Model | In tokens | Out tokens | Cost | Duration |\n|------|-------|-----------|------------|------|----------|\n{rows}",
+        "# Run Summary\n\nWorkflow: **{name}**  \nTotal cost: **${cost:.4}**{notional}  \nDuration: **{dur:.1}s**\n\n## Steps\n\n| Step | Model | In tokens | Out tokens | Cost | Duration |\n|------|-------|-----------|------------|------|----------|\n{rows}{branches}",
         name = wf.workflow.name,
         cost = result.spent_usd,
         notional = notional_note(result.notional_usd),
         dur = result.duration.as_secs_f64(),
+        branches = branch_table(&result.step_results),
     );
     std::fs::write(dir.join("summary.md"), summary)?;
 
     Ok(output_path)
+}
+
+// Empty when no step fanned out, so a simple run's summary reads exactly as before.
+fn branch_table(steps: &[crate::engine::StepResult]) -> String {
+    let rows: String = steps
+        .iter()
+        .filter_map(|step| step.branch_summary_row())
+        .collect();
+    if rows.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n## Branches\n\n| Step | Items | Failed | Unparsed | Rows kept | Rows dropped |\n|------|-------|--------|----------|-----------|--------------|\n{rows}"
+    )
 }
 
 // Labelled so an artifact read months later cannot be mistaken for a bill.
