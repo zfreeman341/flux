@@ -111,6 +111,16 @@ fn validate_accepts_api_fan_out_workflow() {
         .stdout(contains("is valid"));
 }
 
+// The offline example loads this file at run time, and CI compiles the example but never runs it.
+#[test]
+fn validate_accepts_typed_fan_out_workflow() {
+    flux()
+        .args(["validate", "examples/typed-fan-out.toml"])
+        .assert()
+        .success()
+        .stdout(contains("is valid"));
+}
+
 #[test]
 fn explain_shows_fan_out_for_agent_step() {
     flux()
@@ -246,4 +256,62 @@ fn mcp_only_workflow_runs_without_anthropic_api_key() {
         .assert()
         .success()
         .stderr(contains("spent $0.0000"));
+}
+
+// The whole `flux run` path with a stub `claude` first on PATH, standing in for the model.
+#[cfg(unix)]
+#[test]
+fn run_reports_fan_out_items_that_were_lost() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    // Answers `serde` with the JSON the prompt asks for and every other prompt with prose.
+    let stub = temp.path().join("claude");
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+prompt=$(cat)
+case "$prompt" in
+  *"Crate: serde"*) echo '{"crate": "serde", "purpose": "Serializes Rust data."}' ;;
+  *) echo 'no structured data here' ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let workflow =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/typed-fan-out.toml");
+    let path = format!(
+        "{}:{}",
+        temp.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    flux()
+        .current_dir(temp.path())
+        .env("PATH", path)
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(["run", workflow.to_str().unwrap()])
+        .assert()
+        .success()
+        .stderr(contains(
+            "warning: step 'profile' fanned out over 4 items: 3 unparsed",
+        ));
+
+    let run_dir = std::fs::read_dir(temp.path().join(".flux-runs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let summary = std::fs::read_to_string(run_dir.join("summary.md")).unwrap();
+    assert!(
+        summary.contains("| profile | 4 | 0 | 3 | 1 | 0 |"),
+        "{summary}"
+    );
+    let profile = std::fs::read_to_string(run_dir.join("profile.md")).unwrap();
+    assert!(
+        profile.contains("## Branches\n\n- `serde`: 1 row kept\n- `tokio`: unparsed: "),
+        "{profile}"
+    );
 }
