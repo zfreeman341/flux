@@ -60,7 +60,7 @@ struct SchemaDef {
 }
 
 impl Schema {
-    /// A schema with a hand-written row check.
+    /// A schema with a hand-written row check, which must depend on the row alone.
     pub fn new(
         name: impl Into<String>,
         check: impl Fn(&Value) -> Result<(), String> + Send + Sync + 'static,
@@ -101,6 +101,11 @@ impl Schema {
 
     pub fn name(&self) -> &str {
         &self.0.name
+    }
+
+    /// Whether `row` matches this schema. Unlike [`Schema::validate`], logs nothing.
+    pub fn accepts(&self, row: &Value) -> bool {
+        (self.0.check)(row).is_ok()
     }
 
     /// Drops rows that do not match the schema, keeping the rest.
