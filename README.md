@@ -203,6 +203,56 @@ render as pretty JSON, so a model can read them), while `{{ step.rows }}` and
 Fan-out generalizes to records: `parallel_over` a `Records` step runs one branch
 per row, and the prompt or URL template can reach into it with `{{ item.field }}`.
 
+#### Branch outcomes
+
+A fan-out that declares `output_type` keeps the rows it can parse, so one item
+can come back short, or not at all, without failing the step. To keep that from
+being silent, every item an agent or API fan-out runs ends in exactly one
+recorded outcome:
+
+| Outcome | What happened |
+|---|---|
+| `Text` | The step has no `output_type`; the reply was kept as text. |
+| `Rows { kept, dropped }` | The reply parsed as JSON. `kept` rows passed the schema, `dropped` rows failed it. |
+| `Unparsed(reply)` | The call returned, but no JSON was found in the reply. |
+| `Failed(error)` | The call failed. |
+
+A caller reads them from `StepResult::branches`, in item order. A run writes
+them into the step's file under `.flux-runs/<timestamp>/`, for example:
+
+```markdown
+## Branches
+
+- `serde`: 1 row kept
+- `tokio`: 1 row kept, 1 dropped
+- `clap`: unparsed: clap is a command-line argument parser.
+- `rayon`: failed: agent error: scripted failure for rayon
+```
+
+`summary.md` counts them per step, and `flux run` prints a warning for any
+fan-out that lost something:
+
+```
+warning: step 'profile' fanned out over 4 items: 1 failed, 1 unparsed, 1 row dropped
+```
+
+Outcomes describe the run; they are not part of the step's `Artifact`. The next
+step receives only the rows that were kept. If no reply contained any JSON, the
+step's output falls back to text: every reply, with a `[FAILED: …]` note for
+each failed call. If rows parsed but all failed the schema, the output is an
+empty record set. Items cut by `max_items` never run, so they have no outcome.
+Plain HTTP and MCP fan-outs record no branches: they already keep one row per
+item, with the status or error in the row. A probe decides its own rows.
+
+To see a kept row, a dropped row, an unparsed reply and a failed call, with no
+API key and no network:
+
+```sh
+cargo run --example typed_fan_out
+```
+
+`flux run examples/typed-fan-out.toml` runs the same workflow against a real model.
+
 ### Extending flux
 
 Schemas, transforms, and probes are looked up by name in a `Registry`. flux
@@ -318,20 +368,28 @@ notional spend, reported for visibility and never enforced. The provider
 declares which kind it is (`Billing::Metered` or `Billing::Notional`); only
 metered spend is real money and only metered spend can trip the ceiling.
 
-**Partial failure is expected, not fatal.** A fan-out call that fails after
-retries is skipped; the synthesizer is told which items failed and writes
-around the gap. Rate limits (429), overload responses (529), other 5xx, and
-transient connect/timeout failures all get exponential backoff — jittered, so
-a concurrent fan-out doesn't retry in lockstep — and a server-supplied
-`retry-after` overrides the computed delay.
+**Partial failure is expected, not fatal.** A fan-out call that fails is
+skipped and the run continues on what survived. What the next step
+sees depends on the fan-out. Without an `output_type` it gets every item's
+text, with a `[FAILED: …]` note where a call failed, so a synthesizer can write
+around the gap. With one it gets only the rows that were kept, so a failed item
+is simply absent (unless no reply held any JSON, when it gets that text form
+instead). Either way, what became of each item is recorded as a
+[branch outcome](#branch-outcomes) and reported when the run ends. API calls are
+retried before they count as failed: rate limits (429), overload responses
+(529), other 5xx, and transient connect/timeout failures all get exponential
+backoff — jittered, so a concurrent fan-out doesn't retry in lockstep — and a
+server-supplied `retry-after` overrides the computed delay. Agent CLI calls are
+made once.
 
 **Everything is observable — and verifiable.** Structured `tracing` logs per
 step (tokens, cost, duration), and every run writes `.flux-runs/<timestamp>/`
-with each step's exact prompt, output, and a cost summary table — which is
-what makes prompt iteration tractable. Web-search citations are captured as a
-per-step `Sources:` section, so claims in the final output trace back to real
-URLs. Anomalous stop reasons are surfaced, not swallowed: output truncation
-gets a visible marker, and paused server tool turns are automatically resumed.
+with each step's prompt and output, a one-line outcome for each fan-out item,
+and a cost summary table — which is what makes prompt iteration tractable.
+Web-search citations are captured as a per-step `Sources:` section, so claims
+in the final output trace back to real URLs. Anomalous stop reasons are
+surfaced, not swallowed: output truncation gets a visible marker, and paused
+server tool turns are automatically resumed.
 
 **State lives in files, not a database.** Workflows are version-controlled
 TOML. Run state is ephemeral markdown per run. Long-lived context (notes
@@ -363,7 +421,7 @@ access is auditable.
 ## Development
 
 ```sh
-cargo check && cargo clippy -- -D warnings && cargo fmt && cargo test
+cargo check && cargo clippy --all-targets -- -D warnings && cargo fmt && cargo test
 ```
 
-Clippy warnings are errors here. The codebase stays formatted.
+Clippy warnings are errors here, in examples and tests too. The codebase stays formatted.
