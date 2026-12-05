@@ -91,7 +91,8 @@ pub struct StepResult {
     /// One entry per item, in item order, when an agent or API step fans out.
     /// Empty otherwise: plain HTTP and MCP fan-outs keep per-item status in their rows.
     pub branches: Vec<Branch>,
-    /// True when the engine did not run this step: `output` holds a `[SKIPPED — …]` note.
+    /// True when the step has no result of its own: the engine skipped it, or its agent
+    /// call failed. `output` then holds a `[SKIPPED — …]` note for the steps after it.
     pub skipped: bool,
 }
 

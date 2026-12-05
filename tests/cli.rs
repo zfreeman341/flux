@@ -338,7 +338,7 @@ esac
     assert!(summary_step.starts_with("# summary\n"), "{summary_step}");
 }
 
-// Two crates profiled as records, then summarized, with three checks on the result.
+// Written into the temp directory, not read from examples/, so these tests do not move when that file does.
 fn write_eval_workflow(dir: &std::path::Path) -> std::path::PathBuf {
     let workflow = dir.join("eval.toml");
     std::fs::write(
