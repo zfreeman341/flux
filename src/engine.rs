@@ -16,7 +16,7 @@
 //! shared [`crate::cost::BudgetTracker`] as work completes, and the run aborts
 //! once the budget ceiling is crossed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -47,6 +47,8 @@ struct StepContext<'a> {
     workflow: &'a WorkflowFile,
     inputs: &'a HashMap<String, String>,
     step_outputs: &'a HashMap<String, Artifact>,
+    /// Ids of steps that came back as a `[SKIPPED — …]` note instead of a result.
+    skipped: &'a HashSet<String>,
     /// Pre-run cost estimates by step id, used by the reservation guard below.
     estimates: &'a HashMap<String, f64>,
     output_reserve: f64,
@@ -372,6 +374,7 @@ impl Engine {
         let run_start = Instant::now();
         let mut step_outputs: HashMap<String, Artifact> = HashMap::new();
         let mut step_results: Vec<StepResult> = Vec::new();
+        let mut skipped: HashSet<String> = HashSet::new();
 
         // Reserved so a fan-out finishing just under the cap cannot starve the synthesis.
         let estimates: HashMap<String, f64> = crate::estimate::estimate_workflow(workflow)
@@ -402,6 +405,7 @@ impl Engine {
                     workflow,
                     inputs,
                     step_outputs: &step_outputs,
+                    skipped: &skipped,
                     estimates: &estimates,
                     output_reserve,
                 };
@@ -418,6 +422,9 @@ impl Engine {
                 match result {
                     Ok(step_result) => {
                         self.checkpoint(&step_result);
+                        if step_result.skipped {
+                            skipped.insert(step_result.id.clone());
+                        }
                         step_outputs.insert(step_result.id.clone(), step_result.output.clone());
                         step_results.push(step_result);
                     }
@@ -454,6 +461,25 @@ impl Engine {
         budget: &BudgetLock<'_>,
     ) -> crate::Result<StepResult> {
         let step_start = Instant::now();
+
+        // A skipped step leaves a note, not a list: fanning out over it would make a call on the note.
+        if let Some(upstream) = step.parallel_over.as_deref()
+            && ctx.skipped.contains(upstream)
+        {
+            warn!(
+                step = %step.id,
+                upstream,
+                "skipping fan-out: the step it fans out over was skipped"
+            );
+            return Ok(skipped_step(
+                step,
+                format!(
+                    "[SKIPPED — step '{upstream}', which this step fans out over, was skipped, \
+                     so there were no items to process.]"
+                ),
+                step_start,
+            ));
+        }
 
         // Steps in a wave check the same snapshot, so a wave can overshoot by one estimate.
         // A free step is exempt: an HTTP fan-out draws nothing, and gating it on
@@ -1923,6 +1949,80 @@ step = "only"
         assert!(err.is_err(), "no output step means nothing to salvage");
         // The pre-charge for the call that failed came back: a failed run's tracker is read too.
         assert_eq!(budget.spent_usd, 0.0);
+    }
+
+    // Fails the planner's prompt and counts every other call it is asked to make.
+    struct PlannerDown {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AgentProvider for PlannerDown {
+        async fn run(&self, request: AgentRequest) -> crate::Result<AgentResponse> {
+            if request.task.contains("PLAN") {
+                return Err(FluxError::Agent("planner down".into()));
+            }
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(AgentResponse {
+                output: format!("agent[{}]", request.task),
+                duration: Duration::from_millis(1),
+                cost_usd: None,
+            })
+        }
+    }
+
+    // It used to fan out over the skip note itself: one call on a junk prompt, reported as a clean fan-out.
+    #[tokio::test]
+    async fn a_fan_out_over_a_skipped_step_is_skipped_without_a_call() {
+        let wf: WorkflowFile = toml::from_str(
+            r#"
+[workflow]
+name = "t"
+[budget]
+max_usd = 5.0
+[[steps]]
+id = "plan"
+provider = "claude-code"
+prompt = "PLAN"
+[[steps]]
+id = "fan"
+provider = "claude-code"
+prompt = "look into {{ item }}"
+parallel_over = "plan"
+depends_on = ["plan"]
+[[steps]]
+id = "synth"
+provider = "claude-code"
+prompt = "combine {{ fan.output }}"
+depends_on = ["fan"]
+[output]
+step = "synth"
+"#,
+        )
+        .unwrap();
+        let agent = Arc::new(PlannerDown {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let engine = new_agents_only(agent.clone());
+        let mut budget = BudgetTracker::new(5.0);
+        let result = engine.run(&wf, &HashMap::new(), &mut budget).await.unwrap();
+
+        let fan = result.step_results.iter().find(|s| s.id == "fan").unwrap();
+        assert!(fan.skipped);
+        assert!(fan.branches.is_empty());
+        assert!(
+            fan.text()
+                .contains("step 'plan', which this step fans out over, was skipped"),
+            "{}",
+            fan.text()
+        );
+        // The synthesis is the only call: nothing was fanned out over the planner's skip note.
+        assert_eq!(agent.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            result.output.starts_with("agent[combine [SKIPPED"),
+            "{}",
+            result.output
+        );
     }
 
     // Each of these used to leave the pre-charge on the tracker for a call that was never made.
