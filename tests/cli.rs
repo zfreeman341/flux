@@ -309,9 +309,13 @@ esac
         summary.contains("| profile | 4 | 0 | 3 | 1 | 0 |"),
         "{summary}"
     );
-    let profile = std::fs::read_to_string(run_dir.join("profile.md")).unwrap();
+    let profile = std::fs::read_to_string(run_dir.join("steps/profile.md")).unwrap();
     assert!(
         profile.contains("## Branches\n\n- `serde`: 1 row kept\n- `tokio`: unparsed: "),
         "{profile}"
     );
+    // This workflow has a step named `summary`: its file and the run summary must both survive.
+    assert!(summary.starts_with("# Run Summary"), "{summary}");
+    let summary_step = std::fs::read_to_string(run_dir.join("steps/summary.md")).unwrap();
+    assert!(summary_step.starts_with("# summary\n"), "{summary_step}");
 }

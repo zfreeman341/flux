@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -156,6 +156,15 @@ impl StepResult {
             tally.rows_kept,
             tally.rows_dropped,
         ))
+    }
+
+    /// Writes this step's file under `run_dir/steps/`, creating the directory if needed.
+    ///
+    /// A directory of its own, so a step named `summary` cannot replace the run's `summary.md`.
+    pub(crate) fn write_file(&self, run_dir: &Path) -> std::io::Result<()> {
+        let dir = run_dir.join("steps");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(format!("{}.md", self.id)), self.to_markdown())
     }
 
     /// One line naming what a fan-out lost, or `None` when every item came through whole.
@@ -305,8 +314,8 @@ impl Engine {
         self
     }
 
-    /// Writes each step's result into `dir` as it completes, so a run that
-    /// fails partway still leaves its finished steps' outputs on disk.
+    /// Writes each step's result into `dir/steps/` as it completes, so a run
+    /// that fails partway still leaves its finished steps' outputs on disk.
     pub fn with_checkpoint_dir(mut self, dir: PathBuf) -> Self {
         self.checkpoint_dir = Some(dir);
         self
@@ -317,9 +326,7 @@ impl Engine {
         let Some(dir) = &self.checkpoint_dir else {
             return;
         };
-        let write = std::fs::create_dir_all(dir)
-            .and_then(|()| std::fs::write(dir.join(format!("{}.md", step.id)), step.to_markdown()));
-        if let Err(e) = write {
+        if let Err(e) = step.write_file(dir) {
             warn!(step = %step.id, error = %e, "failed to checkpoint step result");
         }
     }
@@ -1940,10 +1947,11 @@ step = "out"
         let err = engine.run(&wf, &HashMap::new(), &mut budget).await;
         assert!(err.is_err());
 
-        let plan_md = std::fs::read_to_string(dir.join("plan.md")).expect("plan.md checkpoint");
+        let plan_md =
+            std::fs::read_to_string(dir.join("steps/plan.md")).expect("plan.md checkpoint");
         assert!(plan_md.contains("alpha\nbeta"), "{plan_md}");
         assert!(
-            !dir.join("out.md").exists(),
+            !dir.join("steps/out.md").exists(),
             "failed step must not checkpoint"
         );
         std::fs::remove_dir_all(&dir).ok();

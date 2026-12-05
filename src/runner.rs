@@ -214,7 +214,7 @@ fn write_run_artifacts(
     std::fs::copy(source_path, dir.join("workflow.toml"))?;
 
     for step in &result.step_results {
-        std::fs::write(dir.join(format!("{}.md", step.id)), step.to_markdown())?;
+        step.write_file(dir)?;
     }
 
     let rows: String = result

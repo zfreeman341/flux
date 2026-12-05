@@ -218,7 +218,7 @@ recorded outcome:
 | `Failed(error)` | The call failed. |
 
 A caller reads them from `StepResult::branches`, in item order. A run writes
-them into the step's file under `.flux-runs/<timestamp>/`, for example:
+them into the step's file under `.flux-runs/<timestamp>/steps/`, for example:
 
 ```markdown
 ## Branches
