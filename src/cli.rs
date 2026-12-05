@@ -1,4 +1,5 @@
 use clap::{Args, Parser, Subcommand};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -12,6 +13,8 @@ pub struct Cli {
 pub enum Command {
     /// Execute a workflow
     Run(RunArgs),
+    /// Run a workflow several times and count how often each of its checks held
+    Eval(EvalArgs),
     /// Validate a workflow file without running it
     Validate(ValidateArgs),
     /// Show what a workflow would do and estimate its cost
@@ -20,11 +23,9 @@ pub enum Command {
     ListModels,
 }
 
+/// The two ways to hand a workflow its inputs, shared by `run` and `eval`.
 #[derive(Debug, Args)]
-pub struct RunArgs {
-    /// Path to the workflow TOML file
-    pub workflow: PathBuf,
-
+pub struct InputArgs {
     /// Input key=value pair; may be repeated for multiple inputs.
     /// A bare value (no '=') maps to key "input".
     /// Example: --input sector="battery storage" --input region="EU"
@@ -36,10 +37,36 @@ pub struct RunArgs {
     /// Example: --input-file notes=~/research/notes.md
     #[arg(long = "input-file")]
     pub input_files: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Path to the workflow TOML file
+    pub workflow: PathBuf,
+
+    #[command(flatten)]
+    pub input: InputArgs,
 
     /// Write output to a file instead of the default outputs/ directory
     #[arg(long)]
     pub output: Option<PathBuf>,
+
+    /// Increase logging verbosity
+    #[arg(short, long)]
+    pub verbose: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct EvalArgs {
+    /// Path to the workflow TOML file; it must declare at least one [[checks]] table
+    pub workflow: PathBuf,
+
+    #[command(flatten)]
+    pub input: InputArgs,
+
+    /// How many times to run the workflow. Each run gets the workflow's whole budget.
+    #[arg(long, default_value = "3")]
+    pub runs: NonZeroUsize,
 
     /// Increase logging verbosity
     #[arg(short, long)]

@@ -1,3 +1,4 @@
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -7,14 +8,16 @@ use flux::registry::Registry;
 use flux::runner;
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
 
     // Check verbose before init so we can set the log level once.
-    let default_filter = match &cli.command {
-        Command::Run(args) if args.verbose => "flux=debug",
-        _ => "flux=info",
+    let verbose = match &cli.command {
+        Command::Run(args) => args.verbose,
+        Command::Eval(args) => args.verbose,
+        _ => false,
     };
+    let default_filter = if verbose { "flux=debug" } else { "flux=info" };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -33,9 +36,18 @@ async fn main() -> Result<()> {
                 .context("workflow execution failed")?;
             runner::finish(&args, &outcome)?;
         }
+        Command::Eval(args) => {
+            let outcome = runner::eval(&args, Arc::new(registry))
+                .await
+                .context("evaluation failed")?;
+            // A check below its pass rate is a result, not an error: exit 1 with no `Error:` trace.
+            if !runner::finish_eval(&outcome) {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         Command::Validate(args) => runner::validate(&args.workflow, &registry)?,
         Command::Explain(args) => runner::explain(&args.workflow, &registry)?,
         Command::ListModels => runner::list_models()?,
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

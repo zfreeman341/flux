@@ -1,17 +1,21 @@
-//! The `flux run` pipeline as a library call.
+//! The `flux run` and `flux eval` pipelines as library calls.
 //!
 //! `main.rs` is a thin wrapper over this module. It lives in the library so a
 //! binary that registers its own schemas, transforms, or probes can run the
-//! same pipeline with its own [`Registry`], then act on the [`RunOutcome`].
+//! same pipelines with its own [`Registry`], then act on the [`RunOutcome`] or
+//! [`EvalOutcome`].
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::FluxError;
-use crate::cli::RunArgs;
-use crate::cost::notional_note;
-use crate::engine::RunResult;
+use crate::agent::CliAgentProvider;
+use crate::cli::{EvalArgs, InputArgs, RunArgs};
+use crate::cost::{BudgetTracker, notional_note};
+use crate::engine::{Engine, RunResult, one_line, plural};
+use crate::eval::Report;
 use crate::registry::Registry;
 use crate::workflow::WorkflowFile;
 
@@ -21,6 +25,13 @@ pub struct RunOutcome {
     pub result: RunResult,
     /// The final report, or `None` if writing run artifacts failed.
     pub output_path: Option<PathBuf>,
+}
+
+/// What `flux eval` measured, for a caller that wants to act on it.
+pub struct EvalOutcome {
+    pub report: Report,
+    /// Holds `eval.md` and one `run-N/` directory of artifacts per run.
+    pub dir: PathBuf,
 }
 
 /// Parses and statically checks a workflow against `registry`.
@@ -37,35 +48,53 @@ pub fn validate(path: &Path, registry: &Registry) -> crate::Result<()> {
     Ok(())
 }
 
-/// Executes a workflow and writes its run artifacts.
-pub async fn run(args: &RunArgs, registry: Arc<Registry>) -> crate::Result<RunOutcome> {
-    let wf = load(&args.workflow, &registry)?;
-
-    let inputs = build_inputs(args)?;
+// What `run` and `eval` both do before anything can be spent: parse, validate, gather inputs.
+fn prepare(
+    workflow: &Path,
+    input: &InputArgs,
+    registry: &Registry,
+) -> crate::Result<(WorkflowFile, HashMap<String, String>)> {
+    let wf = load(workflow, registry)?;
+    let inputs = build_inputs(input)?;
     // Lenient templates would otherwise spend the budget on a prompt full of blanks.
     crate::validator::check_required_inputs(&wf, &inputs)?;
+    Ok((wf, inputs))
+}
 
+// The engine both commands run on: every agent CLI registered, the API client only if needed.
+fn build_engine(wf: &WorkflowFile, registry: Arc<Registry>) -> crate::Result<Engine> {
     // Agent steps route by their `provider` name; claude-code is the default.
-    let agent = Arc::new(crate::agent::CliAgentProvider::claude_code());
+    let agent = Arc::new(CliAgentProvider::claude_code());
     // Skipped entirely for an all-agent workflow, which needs no ANTHROPIC_API_KEY.
     let needs_api = wf.steps.iter().any(|s| !s.is_agent() && !s.is_free());
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let artifact_dir = PathBuf::from(format!(".flux-runs/{ts}"));
-
     let engine = if needs_api {
         let client = crate::anthropic::AnthropicClient::from_env()?;
-        crate::engine::Engine::new(Arc::new(client), agent)?
+        Engine::new(Arc::new(client), agent)?
     } else {
-        crate::engine::Engine::agents_only(agent)?
-    }
-    .with_agent("cursor", Arc::new(crate::agent::CliAgentProvider::cursor()))
-    .with_agent("hermes", Arc::new(crate::agent::CliAgentProvider::hermes()))
-    .with_registry(registry)
-    .with_checkpoint_dir(artifact_dir.clone());
-    let mut budget = crate::cost::BudgetTracker::new(wf.budget.max_usd);
+        Engine::agents_only(agent)?
+    };
+    Ok(engine
+        .with_agent("cursor", Arc::new(CliAgentProvider::cursor()))
+        .with_agent("hermes", Arc::new(CliAgentProvider::hermes()))
+        .with_registry(registry))
+}
+
+// Names a run's directory; a clock set before 1970 yields 0 rather than a panic.
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Executes a workflow and writes its run artifacts.
+pub async fn run(args: &RunArgs, registry: Arc<Registry>) -> crate::Result<RunOutcome> {
+    let (wf, inputs) = prepare(&args.workflow, &args.input, &registry)?;
+
+    let ts = unix_seconds();
+    let artifact_dir = PathBuf::from(format!(".flux-runs/{ts}"));
+    let engine = build_engine(&wf, registry)?.with_checkpoint_dir(artifact_dir.clone());
+    let mut budget = BudgetTracker::new(wf.budget.max_usd);
 
     let result = engine.run(&wf, &inputs, &mut budget).await;
     if result.is_err() && artifact_dir.exists() {
@@ -90,6 +119,92 @@ pub async fn run(args: &RunArgs, registry: Arc<Registry>) -> crate::Result<RunOu
         result,
         output_path,
     })
+}
+
+/// Runs a workflow several times and counts how often each of its `[[checks]]` held.
+///
+/// Runs go one after another, each with the workflow's whole budget. Nothing is
+/// written to `outputs/`: an eval measures a workflow, it does not deliver a result.
+pub async fn eval(args: &EvalArgs, registry: Arc<Registry>) -> crate::Result<EvalOutcome> {
+    let (wf, inputs) = prepare(&args.workflow, &args.input, &registry)?;
+
+    // Both refusals come before the first call, so neither can cost anything.
+    let mut report = Report::new(&wf)?;
+    if let Some(step) = wf.steps.iter().find(|s| s.appends_to.is_some()) {
+        return Err(FluxError::Config(format!(
+            "step '{}' appends to a state file, and an eval would append to it once per run; \
+             `flux eval` does not run a workflow that writes state",
+            step.id
+        )));
+    }
+
+    let runs = args.runs.get();
+    let checks = report.passes().len();
+    let dir = PathBuf::from(format!(".flux-runs/{}-eval", unix_seconds()));
+    let mut engine = build_engine(&wf, registry)?;
+    eprintln!(
+        "Evaluating '{}': {}, each with its own ${:.2} budget (${:.2} in all)",
+        wf.workflow.name,
+        plural(runs, "run"),
+        wf.budget.max_usd,
+        wf.budget.max_usd * runs as f64
+    );
+
+    for number in 1..=runs {
+        let run_dir = dir.join(format!("run-{number}"));
+        // The builder takes the engine by value and hands it back, so one engine serves every run.
+        engine = engine.with_checkpoint_dir(run_dir.clone());
+        // A fresh tracker: a run must not inherit what the runs before it spent.
+        let mut budget = BudgetTracker::new(wf.budget.max_usd);
+        let started = Instant::now();
+
+        match engine.run(&wf, &inputs, &mut budget).await {
+            Ok(result) => {
+                let held = report.record(&result);
+                eprintln!(
+                    "run {number}/{runs}: {held}/{checks} checks held in {:.1}s",
+                    result.duration.as_secs_f64()
+                );
+                if let Err(e) = write_debug_artifacts(&args.workflow, &wf, &result, &run_dir) {
+                    eprintln!("warning: failed to write artifacts for run {number}: {e}");
+                }
+            }
+            Err(e) => {
+                eprintln!("run {number}/{runs}: failed: {}", one_line(&e.to_string()));
+                report.record_failed(&e, &budget, started.elapsed());
+            }
+        }
+
+        // Rewritten after every run, so an interrupted eval still leaves what it measured.
+        if let Err(e) = write_eval_report(&dir, &wf.workflow.name, &report, number, runs) {
+            eprintln!("warning: failed to write the eval report: {e}");
+        }
+    }
+
+    Ok(EvalOutcome { report, dir })
+}
+
+/// Prints the report and where it was written. Returns whether every check met its pass rate.
+pub fn finish_eval(outcome: &EvalOutcome) -> bool {
+    // The table is the command's product, so it goes to stdout; progress went to stderr.
+    println!("{}", outcome.report);
+    eprintln!("Report: {}", outcome.dir.join("eval.md").display());
+    outcome.report.passed()
+}
+
+fn write_eval_report(
+    dir: &Path,
+    workflow_name: &str,
+    report: &Report,
+    finished: usize,
+    planned: usize,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let body = format!(
+        "# Eval: {workflow_name}\n\n{finished} of {planned} runs finished. Each run's artifacts \
+         are in its `run-N/` directory beside this file.\n\n```text\n{report}\n```\n"
+    );
+    std::fs::write(dir.join("eval.md"), body)
 }
 
 /// Reports where the output went and what the run cost.
@@ -127,7 +242,7 @@ pub fn finish(args: &RunArgs, outcome: &RunOutcome) -> crate::Result<()> {
     Ok(())
 }
 
-fn build_inputs(args: &RunArgs) -> crate::Result<HashMap<String, String>> {
+fn build_inputs(args: &InputArgs) -> crate::Result<HashMap<String, String>> {
     let mut inputs = HashMap::new();
 
     for kv in &args.inputs {
@@ -209,7 +324,17 @@ fn write_run_artifacts(
     );
     std::fs::write(&output_path, &output_md)?;
 
-    // .flux-runs/{ts}/ — debug artifacts (prompts, step outputs, summary).
+    write_debug_artifacts(source_path, wf, result, dir)?;
+    Ok(output_path)
+}
+
+// A run directory's contents: the workflow as it was run, a file per step, and summary.md.
+fn write_debug_artifacts(
+    source_path: &Path,
+    wf: &WorkflowFile,
+    result: &RunResult,
+    dir: &Path,
+) -> crate::Result<()> {
     // The engine already checkpointed per-step files here as steps completed.
     std::fs::create_dir_all(dir)?;
     std::fs::copy(source_path, dir.join("workflow.toml"))?;
@@ -243,8 +368,7 @@ fn write_run_artifacts(
         branches = branch_table(&result.step_results),
     );
     std::fs::write(dir.join("summary.md"), summary)?;
-
-    Ok(output_path)
+    Ok(())
 }
 
 // Empty when no step fanned out, so a simple run's summary reads exactly as before.
