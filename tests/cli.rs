@@ -260,10 +260,11 @@ fn mcp_only_workflow_runs_without_anthropic_api_key() {
         .stderr(contains("spent $0.0000"));
 }
 
-// Writes a stub agent CLI into `dir` and returns a PATH for flux to run under.
-//
-// The PATH is the stub's directory and the system tools a stub script needs, never the
-// developer's own: a regression that looks up another agent CLI must find nothing, not a real one.
+/// Writes a stub agent CLI into `dir` and returns a PATH for flux to run under.
+///
+/// The PATH is the stub's directory and the system tools a stub script needs, never the
+/// developer's own: a regression that looks up another agent CLI must not find a real one.
+/// A stub for `claude` must read its stdin, or flux's write of the prompt can hit a closed pipe.
 #[cfg(unix)]
 fn stub_cli(dir: &std::path::Path, name: &str, script: &str) -> String {
     use std::os::unix::fs::PermissionsExt;
@@ -535,6 +536,7 @@ fn eval_keeps_the_whole_error_of_a_run_that_failed_before_any_step_finished() {
         temp.path(),
         "claude",
         r#"#!/bin/sh
+cat > /dev/null
 i=0
 while [ $i -lt 40 ]; do echo "stack frame $i: at some/module/path.js" >&2; i=$((i + 1)); done
 echo 'ROOT CAUSE: quota exhausted' >&2
@@ -693,7 +695,7 @@ fn eval_records_the_workflow_it_ran_not_the_file_as_it_is_now() {
     let path = stub_cli(
         temp.path(),
         "claude",
-        "#!/bin/sh\necho '# edited mid-run' >> single.toml\necho ok\n",
+        "#!/bin/sh\ncat > /dev/null\necho '# edited mid-run' >> single.toml\necho ok\n",
     );
     let workflow = temp.path().join("single.toml");
     std::fs::write(

@@ -114,8 +114,8 @@ impl StepExpectation {
                 // A typed fan-out that parsed nothing falls back to text the engine wrote: item headers.
                 if !step.branches.is_empty() && matches!(step.output, Artifact::Text { .. }) {
                     return Err(format!(
-                        "expected the text to contain {}, but no reply held JSON, so the step has \
-                         no rows to search",
+                        "expected the text to contain {}, but the step parsed no rows, so there \
+                         is nothing to search",
                         quoted(wanted)
                     ));
                 }
@@ -167,9 +167,12 @@ fn usd(amount: f64) -> String {
     }
 }
 
-// A character at a time: `str::to_lowercase` folds a word-final sigma differently from one mid-word.
+// A character at a time, with both lowercase sigmas made one: `str::to_lowercase` picks by position.
 fn fold(text: &str) -> String {
-    text.chars().flat_map(char::to_lowercase).collect()
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+        .collect()
 }
 
 // `{:?}` on a string adds the quotes and escapes a newline, so each one stays on its line.
@@ -642,6 +645,8 @@ mod tests {
         let check = only("step = \"synth\"\ncontains = [\"ΟΔΟΣ\"]");
         assert_eq!(check.check(&run_of(vec![text("synth", "ΟΔΟΣΑ")])), Ok(()));
         assert_eq!(check.check(&run_of(vec![text("synth", "οδοσα")])), Ok(()));
+        // And the word on its own, lowercased the way Greek writes it, with a final sigma.
+        assert_eq!(check.check(&run_of(vec![text("synth", "η οδος")])), Ok(()));
     }
 
     // The fallback text is headed by item labels, so the label must not satisfy the check.
@@ -656,8 +661,8 @@ mod tests {
         assert_eq!(
             check.check(&run_of(vec![fan])),
             fails(
-                "expected the text to contain \"serde\", but no reply held JSON, so the step \
-                 has no rows to search"
+                "expected the text to contain \"serde\", but the step parsed no rows, so there \
+                 is nothing to search"
             )
         );
     }

@@ -369,13 +369,16 @@ What two of the keys read, more exactly:
 
 - `contains` is a plain substring search over the step's text. For records
   that is the rows as JSON. For an API step that searched the web it includes
-  the `Sources:` list. A fan-out with no `output_type` is refused, because its
-  text carries every item's label under an `--- item ---` header and a wanted
-  string could match a label alone; check the step that reads it, or give the
-  fan-out an `output_type`.
-- `max_cost_usd` reads the cost flux recorded: token cost for an API step, the
-  figure the `claude` CLI reports, the step's own `cost_per_call_usd` for
-  `hermes`, and nothing for `cursor`, which reports no cost. A cost bound only
+  the `Sources:` list. An agent or API fan-out with no `output_type` is
+  refused, because its text carries every item's label under an `--- item ---`
+  header and a wanted string could match a label alone; check the step that
+  reads it, or give the fan-out an `output_type`. A typed fan-out that parsed
+  no rows fails the check. An HTTP or MCP row carries the item it was made for,
+  so there a string that names an item is always found.
+- `max_cost_usd` reads the cost flux recorded: token cost plus the per-search
+  charge for an API step, the figure the `claude` CLI reports, the step's
+  `cost_per_call_usd` for `hermes` (an assumed $0.05 when that is not set), and
+  nothing for `cursor`, which reports no cost. A cost bound only
   says a run was not expensive, so pair it with a check that the work was done.
 
 How a report is scored:
