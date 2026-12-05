@@ -32,6 +32,8 @@
 //! - [`artifact`] / [`transform`] / [`registry`] — typed records passed between
 //!   steps, the pure functions over them, and the name lookup that lets another
 //!   crate add its own schemas, transforms, and probes.
+//! - [`eval`] — the `[[checks]]` a workflow declares on its own runs, and the
+//!   report that counts how often each one held across several runs.
 //! - [`runner`] — the `flux run` pipeline as a library call, so a binary built
 //!   on flux with a custom registry reuses it.
 //!
@@ -61,6 +63,7 @@ pub mod cost;
 pub mod engine;
 pub mod error;
 pub mod estimate;
+pub mod eval;
 pub mod http;
 pub mod mcp;
 pub mod parser;

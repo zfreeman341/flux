@@ -18,6 +18,8 @@ pub fn validate_workflow_with(wf: &WorkflowFile, registry: &Registry) -> crate::
     check_parallel_over(wf)?;
     check_output_step(wf)?;
     check_step_kinds(wf, registry)?;
+    // Resolved only to refuse a check that cannot be judged; the result is not needed here.
+    crate::eval::assertions(wf)?;
     Ok(())
 }
 

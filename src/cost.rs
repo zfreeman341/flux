@@ -96,6 +96,15 @@ pub fn resolve_cost(step: &Step, count: usize) -> f64 {
     per_call * count as f64
 }
 
+/// Labelled so a figure read months later cannot be mistaken for a bill. Empty when nothing was notional.
+pub(crate) fn notional_note(notional_usd: f64) -> String {
+    if notional_usd > 0.0 {
+        format!(" (+ ${notional_usd:.4} notional, billed to the agent CLI's own plan)")
+    } else {
+        String::new()
+    }
+}
+
 /// Pricing per million tokens (input, output), verified against
 /// platform.claude.com June 2026: opus 4.7 $5/$25, sonnet 4.6 $3/$15,
 /// haiku 4.5 $1/$5. Unknown models fall back to sonnet pricing.

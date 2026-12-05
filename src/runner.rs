@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use crate::FluxError;
 use crate::cli::RunArgs;
+use crate::cost::notional_note;
 use crate::engine::RunResult;
 use crate::registry::Registry;
 use crate::workflow::WorkflowFile;
@@ -258,15 +259,6 @@ fn branch_table(steps: &[crate::engine::StepResult]) -> String {
     format!(
         "\n## Branches\n\n| Step | Items | Failed | Unparsed | Rows kept | Rows dropped |\n|------|-------|--------|----------|-----------|--------------|\n{rows}"
     )
-}
-
-// Labelled so an artifact read months later cannot be mistaken for a bill.
-fn notional_note(notional_usd: f64) -> String {
-    if notional_usd > 0.0 {
-        format!(" (+ ${notional_usd:.4} notional, billed to the agent CLI's own plan)")
-    } else {
-        String::new()
-    }
 }
 
 /// Lowercases, collapses non-alphanumeric runs to one hyphen, and trims hyphens.

@@ -16,6 +16,9 @@ pub struct WorkflowFile {
     pub mcp: McpConfig,
     pub steps: Vec<Step>,
     pub output: Output,
+    /// What `flux eval` measures each run against. Empty when the file declares none.
+    #[serde(default)]
+    pub checks: Vec<Check>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -335,6 +338,34 @@ impl Step {
 #[derive(Debug, Deserialize)]
 pub struct Output {
     pub step: String,
+}
+
+/// The TOML wire format for one `[[checks]]` table.
+///
+/// Permissive like [`Step`]: every key is optional here, and [`crate::eval`]
+/// turns the table into typed expectations, refusing one that could never pass
+/// or never fail. Unknown keys are an error, unlike on a step: a misspelled
+/// check would otherwise check nothing and report nothing.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Check {
+    /// The step the keys below read. Left out, they read the whole run.
+    pub step: Option<String>,
+    /// Share of runs each key must hold in: above 0, at most 1, and 1 when left out.
+    pub min_pass_rate: Option<f64>,
+    /// The step produced at least this many rows.
+    pub min_rows: Option<usize>,
+    /// At most this many items of the fan-out failed.
+    pub max_failed: Option<usize>,
+    /// At most this many of the fan-out's replies held no JSON.
+    pub max_unparsed: Option<usize>,
+    /// At most this many rows the fan-out parsed failed the schema.
+    pub max_dropped_rows: Option<usize>,
+    /// Every string occurs in the step's text, or in the final output, ignoring case.
+    #[serde(default)]
+    pub contains: Vec<String>,
+    /// The step, or the whole run, cost at most this much.
+    pub max_cost_usd: Option<f64>,
 }
 
 fn default_model() -> String {
