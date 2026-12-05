@@ -24,6 +24,21 @@ use flux::runner;
 
 const RUNS: usize = 5;
 
+/// What the report must say, up to the line that carries the run time.
+const EXPECTED: &str = r#"Check                               Passed  Needs
+profile: at least 3 rows               5/5    5/5
+profile: at most 1 failed item         5/5    5/5
+profile: at most 0 unparsed items      4/5    4/5
+summary: contains "serde", "tokio"     4/5    5/5  FAIL
+
+First failure of each check:
+  profile: at most 0 unparsed items
+    run 2: expected at most 0 unparsed items, got 1
+  summary: contains "serde", "tokio"
+    run 4: expected the text to contain "tokio", but it does not
+
+5 runs in "#;
+
 /// Stands in for the model: profiles every crate correctly, except where a run is scripted to slip.
 struct ScriptedAgent {
     /// Runs finished so far. Atomic because `run` only gets `&self`, shared across concurrent calls.
@@ -106,11 +121,13 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    println!("\n{report}");
+    let rendered = report.to_string();
+    println!("\n{rendered}");
 
-    // The slips are scripted against the workflow file, so say so if the two drift apart.
+    // Compared as text, so a change to a pass rate or a FAIL mark counts as drift, not only a count.
     anyhow::ensure!(
-        report.passes() == [5, 5, 4, 4] && !report.passed(),
+        rendered.starts_with(EXPECTED)
+            && rendered.ends_with("FAIL: 3/4 checks met their pass rate"),
         "examples/typed-fan-out.toml no longer matches the scripted replies"
     );
     println!("\nThe FAIL is scripted: the last check must hold on every run, and run 4 missed it.");

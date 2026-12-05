@@ -24,7 +24,7 @@ max_usd = 0.50
 [[steps]]
 id = "profile"
 provider = "claude-code"
-# The scripted example answers for these four names; change both together.
+# Both scripted examples answer for these four names; change all three files together.
 parallel_items = ["serde", "tokio", "clap", "rayon"]
 # Promotes each reply's JSON to rows; `record` accepts any JSON object.
 output_type = "record"
