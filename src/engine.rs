@@ -89,6 +89,8 @@ pub struct StepResult {
     /// One entry per item, in item order, when an agent or API step fans out.
     /// Empty otherwise: plain HTTP and MCP fan-outs keep per-item status in their rows.
     pub branches: Vec<Branch>,
+    /// True when the engine did not run this step: `output` holds a `[SKIPPED — …]` note.
+    pub skipped: bool,
 }
 
 /// Characters of step output kept in a run artifact file.
@@ -228,17 +230,17 @@ pub struct Branch {
     pub outcome: BranchOutcome,
 }
 
-// A fan-out's outcomes added up once, so the log, the summary and the warning agree.
+// A fan-out's outcomes added up once, so the log, the summary, the warning and the checks agree.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct BranchTally {
-    failed: usize,
-    unparsed: usize,
-    rows_kept: usize,
-    rows_dropped: usize,
+pub(crate) struct BranchTally {
+    pub(crate) failed: usize,
+    pub(crate) unparsed: usize,
+    pub(crate) rows_kept: usize,
+    pub(crate) rows_dropped: usize,
 }
 
 impl BranchTally {
-    fn of(branches: &[Branch]) -> Self {
+    pub(crate) fn of(branches: &[Branch]) -> Self {
         let mut tally = Self::default();
         for branch in branches {
             // Exhaustive: a new outcome will not compile until it is counted here.
@@ -257,7 +259,7 @@ impl BranchTally {
 }
 
 // Cut by characters, not bytes: a byte slice that lands mid-character panics.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match flat.char_indices().nth(ONE_LINE_CAP) {
         Some((byte, _)) => format!("{}…", &flat[..byte]),
@@ -266,7 +268,7 @@ fn one_line(text: &str) -> String {
 }
 
 // "1 row" but "2 rows": a count reads wrong without it.
-fn plural(n: usize, noun: &str) -> String {
+pub(crate) fn plural(n: usize, noun: &str) -> String {
     if n == 1 {
         format!("1 {noun}")
     } else {
@@ -792,6 +794,7 @@ impl Engine {
             cost_usd: cost,
             duration,
             branches: Vec::new(),
+            skipped: false,
         })
     }
 
@@ -855,6 +858,7 @@ impl Engine {
             cost_usd: cost,
             duration,
             branches: Vec::new(),
+            skipped: false,
         })
     }
 
@@ -1029,6 +1033,7 @@ impl Engine {
             cost_usd: actual_cost,
             duration,
             branches,
+            skipped: false,
         })
     }
 
@@ -1153,6 +1158,7 @@ impl Engine {
             cost_usd: total_cost,
             duration,
             branches,
+            skipped: false,
         })
     }
 }
@@ -1227,6 +1233,7 @@ fn empty_fan_out(step: &Step, schema: Option<Schema>, step_start: Instant) -> St
         cost_usd: 0.0,
         duration: step_start.elapsed(),
         branches: Vec::new(),
+        skipped: false,
     }
 }
 
@@ -1242,6 +1249,7 @@ fn skipped_step(step: &Step, output: String, step_start: Instant) -> StepResult 
         cost_usd: 0.0,
         duration: step_start.elapsed(),
         branches: Vec::new(),
+        skipped: true,
     }
 }
 
@@ -1264,6 +1272,7 @@ fn free_step(step: &Step, model: &str, output: Artifact, step_start: Instant) ->
         cost_usd: 0.0,
         duration,
         branches: Vec::new(),
+        skipped: false,
     }
 }
 
@@ -1888,6 +1897,14 @@ step = "synth"
             .unwrap();
         assert_eq!(flaky.cost_usd, 0.0);
         assert!(budget.spent_usd < 0.01, "{}", budget.spent_usd);
+        // Marked, so a check cannot mistake "did nothing" for "lost nothing".
+        assert!(flaky.skipped);
+        let synth = result
+            .step_results
+            .iter()
+            .find(|s| s.id == "synth")
+            .unwrap();
+        assert!(!synth.skipped);
     }
 
     #[tokio::test]
@@ -2009,6 +2026,8 @@ step = "synth"
             .unwrap();
         assert!(fallback.output.rows().is_empty());
         assert_eq!(fallback.cost_usd, 0.0);
+        // Nothing to do is not the same as not run.
+        assert!(!fallback.skipped);
         // The synthesizer saw a zero count, not a template error.
         assert!(result.output.contains("combine 0"), "{}", result.output);
     }
@@ -2232,6 +2251,7 @@ step = "synth"
         let plan = result.step_results.iter().find(|s| s.id == "plan").unwrap();
         assert!(plan.text().contains("SKIPPED"), "{}", plan.text());
         assert_eq!(plan.cost_usd, 0.0);
+        assert!(plan.skipped);
 
         // The output step still ran for real on the partial input.
         let synth = result
