@@ -113,6 +113,8 @@ impl AgentProvider for CliAgentProvider {
         );
 
         let mut command = tokio::process::Command::new(&self.binary);
+        // A timeout drops the future that owns the child; left alive, the CLI keeps working and billing.
+        command.kill_on_drop(true);
         if self.scrub_api_key {
             command.env_remove("ANTHROPIC_API_KEY");
         }
@@ -229,6 +231,33 @@ fn parse_agent_output(stdout: &str) -> (String, Option<f64>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A timed-out call used to leave its process running, past the run and past flux's own exit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_call_that_times_out_is_killed() {
+        let marker = std::env::temp_dir().join(format!("flux-agent-kill-{}", std::process::id()));
+        std::fs::remove_file(&marker).ok();
+        // Run as `sh -c <script> <task>`: the task becomes `$0` and is ignored.
+        let script = format!("sleep 0.3; touch '{}'", marker.display());
+        let agent = CliAgentProvider::new("sh", vec!["-c".to_string(), script]);
+
+        let result = agent
+            .run(AgentRequest {
+                task: "ignored".into(),
+                timeout_secs: 0,
+            })
+            .await;
+        assert!(
+            matches!(&result, Err(FluxError::Agent(message)) if message.contains("timed out")),
+            "expected a timeout, got {:?}",
+            result.map(|r| r.output)
+        );
+
+        // Long enough for the script to have written its marker, had it been left running.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!marker.exists(), "the timed-out process was left running");
+    }
 
     #[test]
     fn parses_claude_json_envelope() {
