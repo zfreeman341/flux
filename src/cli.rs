@@ -23,7 +23,7 @@ pub enum Command {
     ListModels,
 }
 
-/// The two ways to hand a workflow its inputs, shared by `run` and `eval`.
+// Not a doc comment: clap would print one as the description of a command that flattens this in.
 #[derive(Debug, Args)]
 pub struct InputArgs {
     /// Input key=value pair; may be repeated for multiple inputs.
@@ -58,7 +58,7 @@ pub struct RunArgs {
 
 #[derive(Debug, Args)]
 pub struct EvalArgs {
-    /// Path to the workflow TOML file; it must declare at least one [[checks]] table
+    /// Path to the workflow TOML file; it must declare at least one check
     pub workflow: PathBuf,
 
     #[command(flatten)]

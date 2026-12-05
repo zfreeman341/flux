@@ -30,15 +30,23 @@ pub struct RunOutcome {
 /// What `flux eval` measured, for a caller that wants to act on it.
 pub struct EvalOutcome {
     pub report: Report,
-    /// Holds `eval.md` and one `run-N/` directory of artifacts per run.
+    /// This eval's own directory: one `run-N/` per run, and `eval.md`.
     pub dir: PathBuf,
+    /// `eval.md`, or `None` if the last attempt to write it failed.
+    pub report_path: Option<PathBuf>,
 }
 
 /// Parses and statically checks a workflow against `registry`.
 pub fn load(path: &Path, registry: &Registry) -> crate::Result<WorkflowFile> {
-    let wf = crate::parser::parse_workflow(path)?;
+    load_with_source(path, registry).map(|(wf, _)| wf)
+}
+
+// Parses the very text it returns, so a run directory can record exactly what was run.
+fn load_with_source(path: &Path, registry: &Registry) -> crate::Result<(WorkflowFile, String)> {
+    let source = std::fs::read_to_string(path)?;
+    let wf = crate::parser::parse_workflow_str(&source)?;
     crate::validator::validate_workflow_with(&wf, registry)?;
-    Ok(wf)
+    Ok((wf, source))
 }
 
 /// `flux validate`: parse and check, spending nothing.
@@ -48,17 +56,24 @@ pub fn validate(path: &Path, registry: &Registry) -> crate::Result<()> {
     Ok(())
 }
 
-// What `run` and `eval` both do before anything can be spent: parse, validate, gather inputs.
-fn prepare(
-    workflow: &Path,
-    input: &InputArgs,
-    registry: &Registry,
-) -> crate::Result<(WorkflowFile, HashMap<String, String>)> {
-    let wf = load(workflow, registry)?;
+// What `run` and `eval` both need in hand before anything can be spent.
+struct Prepared {
+    workflow: WorkflowFile,
+    /// The file's text as it was parsed, kept for the run directory.
+    source: String,
+    inputs: HashMap<String, String>,
+}
+
+fn prepare(workflow: &Path, input: &InputArgs, registry: &Registry) -> crate::Result<Prepared> {
+    let (workflow, source) = load_with_source(workflow, registry)?;
     let inputs = build_inputs(input)?;
     // Lenient templates would otherwise spend the budget on a prompt full of blanks.
-    crate::validator::check_required_inputs(&wf, &inputs)?;
-    Ok((wf, inputs))
+    crate::validator::check_required_inputs(&workflow, &inputs)?;
+    Ok(Prepared {
+        workflow,
+        source,
+        inputs,
+    })
 }
 
 // The engine both commands run on: every agent CLI registered, the API client only if needed.
@@ -87,9 +102,36 @@ fn unix_seconds() -> u64 {
         .as_secs()
 }
 
+// `create_dir` fails when the name is taken, so two evals in one second cannot share a directory.
+fn claim_eval_dir(root: &Path, ts: u64) -> std::io::Result<PathBuf> {
+    // Wrapped so the error names the path: a bare "Permission denied" does not say of what.
+    let named = |path: &Path, e: std::io::Error| {
+        std::io::Error::new(e.kind(), format!("cannot create {}: {e}", path.display()))
+    };
+    std::fs::create_dir_all(root).map_err(|e| named(root, e))?;
+
+    let mut attempt = 1;
+    loop {
+        let name = match attempt {
+            1 => format!("{ts}-eval"),
+            n => format!("{ts}-eval-{n}"),
+        };
+        let dir = root.join(name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(e) => return Err(named(&dir, e)),
+        }
+    }
+}
+
 /// Executes a workflow and writes its run artifacts.
 pub async fn run(args: &RunArgs, registry: Arc<Registry>) -> crate::Result<RunOutcome> {
-    let (wf, inputs) = prepare(&args.workflow, &args.input, &registry)?;
+    let Prepared {
+        workflow: wf,
+        source,
+        inputs,
+    } = prepare(&args.workflow, &args.input, &registry)?;
 
     let ts = unix_seconds();
     let artifact_dir = PathBuf::from(format!(".flux-runs/{ts}"));
@@ -105,14 +147,13 @@ pub async fn run(args: &RunArgs, registry: Arc<Registry>) -> crate::Result<RunOu
     }
     let result = result?;
 
-    let output_path =
-        match write_run_artifacts(&args.workflow, &wf, &result, &inputs, &artifact_dir, ts) {
-            Ok(path) => Some(path),
-            Err(e) => {
-                eprintln!("warning: failed to write run artifacts: {e}");
-                None
-            }
-        };
+    let output_path = match write_run_artifacts(&source, &wf, &result, &inputs, &artifact_dir, ts) {
+        Ok(path) => Some(path),
+        Err(e) => {
+            eprintln!("warning: failed to write run artifacts: {e}");
+            None
+        }
+    };
 
     Ok(RunOutcome {
         workflow: wf,
@@ -126,7 +167,11 @@ pub async fn run(args: &RunArgs, registry: Arc<Registry>) -> crate::Result<RunOu
 /// Runs go one after another, each with the workflow's whole budget. Nothing is
 /// written to `outputs/`: an eval measures a workflow, it does not deliver a result.
 pub async fn eval(args: &EvalArgs, registry: Arc<Registry>) -> crate::Result<EvalOutcome> {
-    let (wf, inputs) = prepare(&args.workflow, &args.input, &registry)?;
+    let Prepared {
+        workflow: wf,
+        source,
+        inputs,
+    } = prepare(&args.workflow, &args.input, &registry)?;
 
     // Both refusals come before the first call, so neither can cost anything.
     let mut report = Report::new(&wf)?;
@@ -140,8 +185,10 @@ pub async fn eval(args: &EvalArgs, registry: Arc<Registry>) -> crate::Result<Eva
 
     let runs = args.runs.get();
     let checks = report.passes().len();
-    let dir = PathBuf::from(format!(".flux-runs/{}-eval", unix_seconds()));
     let mut engine = build_engine(&wf, registry)?;
+    // Claimed before the first call: an eval that cannot record what it measures should not start.
+    let dir = claim_eval_dir(Path::new(".flux-runs"), unix_seconds())?;
+    let mut report_path = None;
     eprintln!(
         "Evaluating '{}': {}, each with its own ${:.2} budget (${:.2} in all)",
         wf.workflow.name,
@@ -152,6 +199,10 @@ pub async fn eval(args: &EvalArgs, registry: Arc<Registry>) -> crate::Result<Eva
 
     for number in 1..=runs {
         let run_dir = dir.join(format!("run-{number}"));
+        // Made now, so a run that fails before any step finishes still has a place for its error.
+        if let Err(e) = std::fs::create_dir_all(&run_dir) {
+            eprintln!("warning: failed to create {}: {e}", run_dir.display());
+        }
         // The builder takes the engine by value and hands it back, so one engine serves every run.
         engine = engine.with_checkpoint_dir(run_dir.clone());
         // A fresh tracker: a run must not inherit what the runs before it spent.
@@ -165,30 +216,45 @@ pub async fn eval(args: &EvalArgs, registry: Arc<Registry>) -> crate::Result<Eva
                     "run {number}/{runs}: {held}/{checks} checks held in {:.1}s",
                     result.duration.as_secs_f64()
                 );
-                if let Err(e) = write_debug_artifacts(&args.workflow, &wf, &result, &run_dir) {
+                if let Err(e) = write_debug_artifacts(&source, &wf, &result, &run_dir) {
                     eprintln!("warning: failed to write artifacts for run {number}: {e}");
                 }
             }
             Err(e) => {
                 eprintln!("run {number}/{runs}: failed: {}", one_line(&e.to_string()));
+                // The report keeps one line of the error; the whole of it stays with the run.
+                if let Err(io) = std::fs::write(run_dir.join("error.txt"), e.to_string()) {
+                    eprintln!("warning: failed to write the error of run {number}: {io}");
+                }
                 report.record_failed(&e, &budget, started.elapsed());
             }
         }
 
         // Rewritten after every run, so an interrupted eval still leaves what it measured.
-        if let Err(e) = write_eval_report(&dir, &wf.workflow.name, &report, number, runs) {
-            eprintln!("warning: failed to write the eval report: {e}");
-        }
+        report_path = match write_eval_report(&dir, &wf.workflow.name, &report, number, runs) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                eprintln!("warning: failed to write the eval report: {e}");
+                None
+            }
+        };
     }
 
-    Ok(EvalOutcome { report, dir })
+    Ok(EvalOutcome {
+        report,
+        dir,
+        report_path,
+    })
 }
 
 /// Prints the report and where it was written. Returns whether every check met its pass rate.
 pub fn finish_eval(outcome: &EvalOutcome) -> bool {
     // The table is the command's product, so it goes to stdout; progress went to stderr.
     println!("{}", outcome.report);
-    eprintln!("Report: {}", outcome.dir.join("eval.md").display());
+    // Named only when it is there: each failed write was already reported as a warning.
+    if let Some(path) = &outcome.report_path {
+        eprintln!("Report: {}", path.display());
+    }
     outcome.report.passed()
 }
 
@@ -198,13 +264,15 @@ fn write_eval_report(
     report: &Report,
     finished: usize,
     planned: usize,
-) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+) -> std::io::Result<PathBuf> {
     let body = format!(
-        "# Eval: {workflow_name}\n\n{finished} of {planned} runs finished. Each run's artifacts \
-         are in its `run-N/` directory beside this file.\n\n```text\n{report}\n```\n"
+        "# Eval: {workflow_name}\n\n{finished} of {planned} runs finished. Each run's files are \
+         in its `run-N/` directory beside this one; a run that failed outright leaves its error \
+         in `error.txt` there.\n\n```text\n{report}\n```\n"
     );
-    std::fs::write(dir.join("eval.md"), body)
+    let path = dir.join("eval.md");
+    std::fs::write(&path, body)?;
+    Ok(path)
 }
 
 /// Reports where the output went and what the run cost.
@@ -287,7 +355,7 @@ fn resolve_output_dir(output_dir: &Option<String>) -> PathBuf {
 }
 
 fn write_run_artifacts(
-    source_path: &std::path::Path,
+    source: &str,
     wf: &crate::workflow::WorkflowFile,
     result: &crate::engine::RunResult,
     inputs: &HashMap<String, String>,
@@ -324,20 +392,21 @@ fn write_run_artifacts(
     );
     std::fs::write(&output_path, &output_md)?;
 
-    write_debug_artifacts(source_path, wf, result, dir)?;
+    write_debug_artifacts(source, wf, result, dir)?;
     Ok(output_path)
 }
 
-// A run directory's contents: the workflow as it was run, a file per step, and summary.md.
+// Shared by `run` and `eval`, so a run directory looks the same whichever command made it.
 fn write_debug_artifacts(
-    source_path: &Path,
+    source: &str,
     wf: &WorkflowFile,
     result: &RunResult,
     dir: &Path,
 ) -> crate::Result<()> {
     // The engine already checkpointed per-step files here as steps completed.
     std::fs::create_dir_all(dir)?;
-    std::fs::copy(source_path, dir.join("workflow.toml"))?;
+    // The text that was parsed, not the file as it is now: it may have been edited mid-run.
+    std::fs::write(dir.join("workflow.toml"), source)?;
 
     for step in &result.step_results {
         step.write_file(dir)?;
@@ -508,4 +577,39 @@ pub fn list_models() -> crate::Result<()> {
         "claude-opus-4-7"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Two evals in the same second used to write into one directory, each over the other's report.
+    #[test]
+    fn evals_in_the_same_second_get_directories_of_their_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".flux-runs");
+
+        let first = claim_eval_dir(&root, 1_700_000_000).unwrap();
+        let second = claim_eval_dir(&root, 1_700_000_000).unwrap();
+        let third = claim_eval_dir(&root, 1_700_000_000).unwrap();
+        assert_eq!(first, root.join("1700000000-eval"));
+        assert_eq!(second, root.join("1700000000-eval-2"));
+        assert_eq!(third, root.join("1700000000-eval-3"));
+        assert!(first.is_dir() && second.is_dir() && third.is_dir());
+
+        // Another second is another name, with no suffix.
+        let later = claim_eval_dir(&root, 1_700_000_001).unwrap();
+        assert_eq!(later, root.join("1700000001-eval"));
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_made_is_an_error_that_names_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let blocked = temp.path().join("in-the-way");
+        std::fs::write(&blocked, "a file, not a directory").unwrap();
+
+        let err = claim_eval_dir(&blocked, 1).unwrap_err().to_string();
+        assert!(err.starts_with("cannot create "), "{err}");
+        assert!(err.contains("in-the-way"), "{err}");
+    }
 }

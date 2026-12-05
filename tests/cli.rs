@@ -260,7 +260,10 @@ fn mcp_only_workflow_runs_without_anthropic_api_key() {
         .stderr(contains("spent $0.0000"));
 }
 
-// Writes a stub agent CLI into `dir` and returns a PATH that finds it first, so no model is called.
+// Writes a stub agent CLI into `dir` and returns a PATH for flux to run under.
+//
+// The PATH is the stub's directory and the system tools a stub script needs, never the
+// developer's own: a regression that looks up another agent CLI must find nothing, not a real one.
 #[cfg(unix)]
 fn stub_cli(dir: &std::path::Path, name: &str, script: &str) -> String {
     use std::os::unix::fs::PermissionsExt;
@@ -268,11 +271,18 @@ fn stub_cli(dir: &std::path::Path, name: &str, script: &str) -> String {
     let stub = dir.join(name);
     std::fs::write(&stub, script).unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-    format!(
-        "{}:{}",
-        dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    )
+    format!("{}:/usr/bin:/bin", dir.display())
+}
+
+// The one directory an eval left under `.flux-runs`.
+#[cfg(unix)]
+fn only_eval_dir(cwd: &std::path::Path) -> std::path::PathBuf {
+    let mut dirs: Vec<_> = std::fs::read_dir(cwd.join(".flux-runs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    dirs.remove(0)
 }
 
 // The whole `flux run` path with a stub `claude` first on PATH, standing in for the model.
@@ -369,10 +379,12 @@ contains = ["serde"]
 #[test]
 fn eval_passes_when_every_check_holds_on_every_run() {
     let temp = tempfile::tempdir().unwrap();
+    // Each call first copies down what eval.md says at that moment, if it exists yet.
     let path = stub_cli(
         temp.path(),
         "claude",
         r#"#!/bin/sh
+grep -h "runs finished" .flux-runs/*/eval.md >> "$0.seen" 2>/dev/null
 prompt=$(cat)
 case "$prompt" in
   *"Crate: serde"*) echo '{"crate": "serde"}' ;;
@@ -397,6 +409,11 @@ esac
         .stderr(contains("run 2/2: 3/3 checks held"))
         .stdout(contains("profile: at least 2 rows"))
         .stdout(contains("PASS: 3/3 checks met their pass rate"));
+
+    // Run 2's calls saw run 1 already written up: an eval killed midway keeps what it measured.
+    let seen = std::fs::read_to_string(temp.path().join("claude.seen")).unwrap();
+    assert!(seen.contains("1 of 2 runs finished"), "{seen}");
+    assert!(!seen.contains("2 of 2 runs finished"), "{seen}");
 }
 
 // A check below its pass rate is the command's result: exit 1, the table, and no error trace.
@@ -433,12 +450,7 @@ esac
         .stdout(contains("FAIL: 1/3 checks met their pass rate"))
         .stderr(contains("Error:").not());
 
-    let eval_dir = std::fs::read_dir(temp.path().join(".flux-runs"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let eval_dir = only_eval_dir(temp.path());
     assert!(
         eval_dir.to_string_lossy().ends_with("-eval"),
         "{eval_dir:?}"
@@ -500,16 +512,249 @@ esac
         .stdout(contains("model overloaded"))
         .stdout(contains("FAIL: 0/3 checks met their pass rate"));
 
-    let eval_dir = std::fs::read_dir(temp.path().join(".flux-runs"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let eval_dir = only_eval_dir(temp.path());
     // The failed run keeps the step that finished before it died, in its own directory.
     assert!(eval_dir.join("run-1/steps/profile.md").exists());
     assert!(!eval_dir.join("run-1/summary.md").exists());
     assert!(eval_dir.join("run-2/summary.md").exists());
+    // Each run checkpoints into its own directory: run 2's summary step is not in run 1's.
+    assert!(!eval_dir.join("run-1/steps/summary.md").exists());
+    assert!(eval_dir.join("run-2/steps/summary.md").exists());
+    let error = std::fs::read_to_string(eval_dir.join("run-1/error.txt")).unwrap();
+    assert!(error.contains("model overloaded"), "{error}");
+    assert!(!eval_dir.join("run-2/error.txt").exists());
+}
+
+// The report cuts an error to one line; the run's own directory keeps all of it.
+#[cfg(unix)]
+#[test]
+fn eval_keeps_the_whole_error_of_a_run_that_failed_before_any_step_finished() {
+    let temp = tempfile::tempdir().unwrap();
+    // Forty lines of noise, then the line that matters, far past the report's 200 characters.
+    let path = stub_cli(
+        temp.path(),
+        "claude",
+        r#"#!/bin/sh
+i=0
+while [ $i -lt 40 ]; do echo "stack frame $i: at some/module/path.js" >&2; i=$((i + 1)); done
+echo 'ROOT CAUSE: quota exhausted' >&2
+exit 1
+"#,
+    );
+    let workflow = temp.path().join("single.toml");
+    std::fs::write(
+        &workflow,
+        r#"
+[workflow]
+name = "single"
+[budget]
+max_usd = 1.0
+[[steps]]
+id = "only"
+provider = "claude-code"
+prompt = "say ok"
+[output]
+step = "only"
+
+[[checks]]
+contains = ["ok"]
+"#,
+    )
+    .unwrap();
+
+    flux()
+        .current_dir(temp.path())
+        .env("PATH", path)
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(["eval", workflow.to_str().unwrap(), "--runs", "1"])
+        .assert()
+        .code(1)
+        .stdout(contains("  run 1: agent error: 'claude' exited with"))
+        .stdout(contains("ROOT CAUSE").not());
+
+    // No step finished, and the run still has a directory holding the error in full.
+    let error =
+        std::fs::read_to_string(only_eval_dir(temp.path()).join("run-1/error.txt")).unwrap();
+    assert!(error.contains("stack frame 39"), "{error}");
+    assert!(error.ends_with("ROOT CAUSE: quota exhausted"), "{error}");
+}
+
+// A failed call is not spend: only the call that succeeded before it is counted.
+#[cfg(unix)]
+#[test]
+fn eval_counts_what_a_failed_run_spent_and_not_the_call_that_failed() {
+    let temp = tempfile::tempdir().unwrap();
+    // `hermes` gets its task as an argument. The second step's prompt is the one that fails.
+    let path = stub_cli(
+        temp.path(),
+        "hermes",
+        r#"#!/bin/sh
+case "$*" in
+  *"write the report"*) echo 'upstream unavailable' >&2; exit 1 ;;
+  *) echo 'ok' ;;
+esac
+"#,
+    );
+    let workflow = temp.path().join("metered.toml");
+    std::fs::write(
+        &workflow,
+        r#"
+[workflow]
+name = "metered"
+[budget]
+max_usd = 1.0
+[[steps]]
+id = "gather"
+provider = "hermes"
+cost_per_call_usd = 0.10
+prompt = "gather the facts"
+[[steps]]
+id = "report"
+provider = "hermes"
+cost_per_call_usd = 0.25
+depends_on = ["gather"]
+prompt = "write the report from {{ gather.output }}"
+[output]
+step = "report"
+
+[[checks]]
+contains = ["ok"]
+"#,
+    )
+    .unwrap();
+
+    flux()
+        .current_dir(temp.path())
+        .env("PATH", path)
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(["eval", workflow.to_str().unwrap()])
+        .assert()
+        .code(1)
+        .stdout(contains("  run 3: agent error: 'hermes' exited with"))
+        // Three runs at $0.10 for the call that worked; nothing for the $0.25 call that did not.
+        .stdout(contains(", cost $0.3000\n"));
+}
+
+// `--input` is shared with `flux run`; this is the one test that sees a value reach a prompt.
+#[cfg(unix)]
+#[test]
+fn eval_passes_its_inputs_to_every_run() {
+    let temp = tempfile::tempdir().unwrap();
+    // The stub answers with the prompt it was given, so the check reads what the run was sent.
+    let path = stub_cli(temp.path(), "claude", "#!/bin/sh\ncat\n");
+    let workflow = temp.path().join("echo.toml");
+    std::fs::write(
+        &workflow,
+        r#"
+[workflow]
+name = "echo"
+[budget]
+max_usd = 1.0
+[inputs]
+topic = { description = "what to write about" }
+[[steps]]
+id = "only"
+provider = "claude-code"
+prompt = "Topic: {{ topic }}"
+[output]
+step = "only"
+
+[[checks]]
+contains = ["Topic: rust-lang"]
+"#,
+    )
+    .unwrap();
+
+    flux()
+        .current_dir(temp.path())
+        .env("PATH", path)
+        .env_remove("ANTHROPIC_API_KEY")
+        .args([
+            "eval",
+            workflow.to_str().unwrap(),
+            "--runs",
+            "2",
+            "--input",
+            "topic=rust-lang",
+        ])
+        .assert()
+        .success()
+        .stdout(contains(
+            "only: contains \"Topic: rust-lang\"     2/2    2/2",
+        ));
+}
+
+// Editing prompts while an eval runs is ordinary; the record must be of what was measured.
+#[cfg(unix)]
+#[test]
+fn eval_records_the_workflow_it_ran_not_the_file_as_it_is_now() {
+    let temp = tempfile::tempdir().unwrap();
+    // The stub appends to the workflow file while the run that called it is still going.
+    let path = stub_cli(
+        temp.path(),
+        "claude",
+        "#!/bin/sh\necho '# edited mid-run' >> single.toml\necho ok\n",
+    );
+    let workflow = temp.path().join("single.toml");
+    std::fs::write(
+        &workflow,
+        r#"
+[workflow]
+name = "single"
+[budget]
+max_usd = 1.0
+[[steps]]
+id = "only"
+provider = "claude-code"
+prompt = "say ok"
+[output]
+step = "only"
+
+[[checks]]
+contains = ["ok"]
+"#,
+    )
+    .unwrap();
+
+    flux()
+        .current_dir(temp.path())
+        .env("PATH", path)
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(["eval", workflow.to_str().unwrap(), "--runs", "1"])
+        .assert()
+        .success();
+
+    let on_disk = std::fs::read_to_string(&workflow).unwrap();
+    assert!(on_disk.contains("# edited mid-run"), "{on_disk}");
+    let recorded =
+        std::fs::read_to_string(only_eval_dir(temp.path()).join("run-1/workflow.toml")).unwrap();
+    assert!(!recorded.contains("# edited mid-run"), "{recorded}");
+    assert!(recorded.contains("prompt = \"say ok\""), "{recorded}");
+}
+
+// An eval that cannot record what it measures stops before the first call is made.
+#[cfg(unix)]
+#[test]
+fn eval_does_not_start_when_it_cannot_create_its_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = stub_cli(
+        temp.path(),
+        "claude",
+        "#!/bin/sh\ntouch \"$0.called\"\necho ok\n",
+    );
+    let workflow = write_eval_workflow(temp.path());
+    // A file where the directory should go.
+    std::fs::write(temp.path().join(".flux-runs"), "in the way").unwrap();
+
+    flux()
+        .current_dir(temp.path())
+        .env("PATH", path)
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(["eval", workflow.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(contains("cannot create .flux-runs"));
+    assert!(!temp.path().join("claude.called").exists());
 }
 
 // `hermes` bills as metered spend, so this is the one stub whose runs draw on the budget.

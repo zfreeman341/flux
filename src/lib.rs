@@ -34,8 +34,8 @@
 //!   crate add its own schemas, transforms, and probes.
 //! - [`eval`] — the `[[checks]]` a workflow declares on its own runs, and the
 //!   report that counts how often each one held across several runs.
-//! - [`runner`] — the `flux run` pipeline as a library call, so a binary built
-//!   on flux with a custom registry reuses it.
+//! - [`runner`] — the `flux run` and `flux eval` pipelines as library calls, so
+//!   a binary built on flux with a custom registry reuses them.
 //!
 //! ## Example
 //!
