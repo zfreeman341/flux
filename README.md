@@ -124,7 +124,8 @@ namespaced (`{{ find.output }}`).
 | Command | What it does |
 |---|---|
 | `flux run <file>` | Execute a workflow. `--input k=v` and `--input-file k=path` bind inputs; `--output path` redirects the result. |
-| `flux validate <file>` | Parse + static checks (unique ids, dangling deps, cycles, provider names) without spending anything. |
+| `flux eval <file>` | Run a workflow `--runs N` times (default 3) and count how often each of its `[[checks]]` held. Exits 1 if any check is below its pass rate. See [Evaluating a workflow](#evaluating-a-workflow). |
+| `flux validate <file>` | Parse + static checks (unique ids, dangling deps, cycles, provider names, checks that could never pass or fail) without spending anything. |
 | `flux explain <file>` | Show the execution plan with a per-step and total cost estimate. No API calls. |
 | `flux list-models` | The supported model shorthand. |
 
@@ -302,6 +303,107 @@ An unknown `output_type`, `transform`, or `probe` name is rejected by
 | `reads_from` | Map of template variable → state file path, loaded before the step runs. |
 | `appends_to` | State file the step's output is appended to (timestamped) after it runs. |
 
+## Evaluating a workflow
+
+A workflow whose steps call a model does not behave the same way twice, so one
+good run proves little. `flux eval` runs a workflow several times and counts how
+often each thing you expect of a run actually held.
+
+The expectations live in the workflow file, as `[[checks]]` tables:
+
+```toml
+[[checks]]
+step = "profile"
+min_rows = 3
+max_failed = 1
+
+[[checks]]
+step = "profile"
+max_unparsed = 0
+min_pass_rate = 0.8
+
+[[checks]]
+contains = ["serde", "tokio"]
+```
+
+```sh
+flux eval examples/typed-fan-out.toml --runs 5
+```
+
+Each key becomes one line of the report. This one is from
+`cargo run --example eval`, which evaluates the same file against a scripted
+model that slips twice in five runs. It needs no API key and no network, and
+spends nothing:
+
+```
+Check                               Passed  Needs
+profile: at least 3 rows               5/5    5/5
+profile: at most 1 failed item         5/5    5/5
+profile: at most 0 unparsed items      4/5    4/5
+summary: contains "serde", "tokio"     4/5    5/5  FAIL
+
+First failure of each check:
+  profile: at most 0 unparsed items
+    run 2: expected at most 0 unparsed items, got 1
+  summary: contains "serde", "tokio"
+    run 4: expected the text to contain "tokio", but it does not
+
+5 runs in 0.0s, cost $0.0000
+FAIL: 3/4 checks met their pass rate
+```
+
+| Key | Reads | Holds for a run when |
+|---|---|---|
+| `step` | | Names the step the table's other keys read. Left out, they read the whole run. |
+| `min_rows` | a step that produces records | it produced at least this many rows |
+| `max_failed` | an agent or API fan-out | at most this many items failed |
+| `max_unparsed` | a fan-out with `output_type` | at most this many replies held no JSON |
+| `max_dropped_rows` | a fan-out with `output_type` | at most this many parsed rows failed the schema |
+| `contains` | a step, or the final output | every listed string occurs in its text, ignoring case |
+| `max_cost_usd` | a step, or the whole run | it cost at most this much (for the run: metered plus notional) |
+| `min_pass_rate` | | The share of runs each key in the table must hold in: above 0, at most 1. Default 1, meaning every run. |
+
+The three fan-out keys count [branch outcomes](#branch-outcomes).
+
+How a report is scored:
+
+- Each key is its own line with its own count. `Needs` is the fewest runs that
+  reach the line's pass rate, with no rounding: 4 of 5 reaches `0.8`, and 2 of
+  3 does not reach `0.67`.
+- A run that fails outright counts against every check, so a workflow that
+  crashes four times in five reads 1/5, not 1/1.
+- A check on a step the engine skipped fails for that run. A skipped step
+  spends nothing and loses nothing, so it would otherwise pass every "at most".
+- `flux eval` exits 1 when any line is below what it needs, so it can gate a
+  CI job.
+
+`flux validate` refuses a check that could never pass or never fail: an unknown
+step, `min_rows` on a step that only produces text, a fan-out key on a step
+that does not fan out, a cost bound on a step that is always free. A misspelled
+key is a parse error, since a check that silently checks nothing is worse than
+no check.
+
+What an eval costs and touches:
+
+- Runs go one after another, and each enforces the workflow's own
+  `budget.max_usd`. The combined figure for all runs is printed before the
+  first call.
+- Every run is a real run: HTTP requests are sent and MCP tools are called once
+  per run. A workflow with an `appends_to` step is refused, because it would
+  append to its state file once per run.
+- Artifacts go to `.flux-runs/<timestamp>-eval/`: `eval.md`, rewritten after
+  each run so an interrupted eval keeps what it measured, and one `run-N/`
+  directory per run. Nothing is written to `outputs/`.
+
+Every check is counted or matched, so judging a run is free and gives the same
+answer every time. That is the limit of them too: a check can tell you a
+fan-out lost an item or an output dropped a name, not whether a summary is
+any good. Grading by a model is the usual next layer, and is not built.
+
+To drive the engine yourself, `flux::eval::Report` is the piece to use, as
+[`examples/eval.rs`](examples/eval.rs) does: `Report::new(&workflow)`, then
+`record` each `RunResult`, then print it or ask `passed()`.
+
 ## Architecture
 
 ```
@@ -410,10 +512,14 @@ access is auditable.
 - **Cheap models plan, strong models synthesize** — Haiku decomposes and
   extracts, Sonnet reasons over the assembled evidence. The schema makes the
   per-step model choice explicit.
+- **Measure a rate, not a run** — `flux eval` counts each check over several
+  runs against a pass rate, because a model-backed workflow that worked once
+  has not been shown to work.
 
 ## Roadmap
 
 - Deterministic replay of recorded runs
+- Model-graded checks for `flux eval`, for what counting cannot see
 - Context truncation / summarization when assembled inputs grow large
 - Workflow composition (workflows as steps)
 - Streaming output for long synthesis steps
