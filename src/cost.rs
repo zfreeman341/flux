@@ -48,6 +48,16 @@ impl BudgetTracker {
         Ok(())
     }
 
+    /// Charges for a call before it is made. A charge that would cross the limit is
+    /// taken back before the error returns, because the call it paid for will not happen.
+    pub fn precharge(&mut self, cost: f64) -> crate::Result<()> {
+        let charged = self.add(cost);
+        if charged.is_err() {
+            self.refund(cost);
+        }
+        charged
+    }
+
     /// Lifts the cap so the output step can still synthesize after a step was skipped.
     pub fn enable_emergency(&mut self) {
         self.emergency = true;
@@ -146,6 +156,22 @@ mod tests {
         assert!(matches!(err, FluxError::BudgetExceeded { .. }));
         // Recorded even when the limit trips; callers refund if no real spend happened.
         assert!((budget.spent_usd - 1.5).abs() < EPS);
+    }
+
+    #[test]
+    fn a_precharge_that_trips_the_limit_leaves_nothing_behind() {
+        let mut budget = BudgetTracker::new(1.0);
+        budget.add(0.75).unwrap();
+        let err = budget.precharge(0.5).unwrap_err();
+        // The error still reports what the charge would have come to.
+        assert!(
+            matches!(err, FluxError::BudgetExceeded { spent, .. } if (spent - 1.25).abs() < EPS)
+        );
+        // Unlike `add`, nothing stays recorded: the call it was for will never be made.
+        assert!((budget.spent_usd - 0.75).abs() < EPS);
+        // One that fits is an ordinary charge.
+        budget.precharge(0.25).unwrap();
+        assert!((budget.spent_usd - 1.0).abs() < EPS);
     }
 
     #[test]

@@ -487,9 +487,6 @@ impl Engine {
 
         let step_inputs = load_state_for_step(step, ctx.inputs)?;
 
-        // Snapshot so a pre-charge can be refunded if the step dies before any agent runs.
-        let pre_step_spent = budget.lock().await.spent_usd;
-
         // Exhaustive: adding a step kind will not compile until it is handled here.
         let attempt = match step.resolve(&self.registry)? {
             StepKind::Transform(t) => {
@@ -527,21 +524,10 @@ impl Engine {
 
         let step_result = match attempt {
             Ok(r) => r,
+            // Only a pre-charge reaches here, and `precharge` already took it back: no call was made.
             // enable_emergency below lifts the cap so the output step can still synthesize.
-            Err(FluxError::BudgetExceeded { spent, limit }) => {
+            Err(FluxError::BudgetExceeded { limit, .. }) => {
                 let mut tracker = budget.lock().await;
-                // A pre-charge that tripped the cap spent no real money, so refund it.
-                if step.parallel_over.is_some() {
-                    let phantom = spent - pre_step_spent;
-                    if phantom > 0.0 {
-                        tracker.refund(phantom);
-                        warn!(
-                            step = %step.id,
-                            refunded = format!("{:.4}", phantom),
-                            "refunded parallel pre-charge: no agents ran"
-                        );
-                    }
-                }
                 warn!(
                     step = %step.id,
                     spent = format!("{:.4}", tracker.spent_usd),
@@ -574,12 +560,6 @@ impl Engine {
             // sink it — the same posture as a failed fan-out item. The output
             // step is exempt: with no synthesis there is nothing to salvage.
             Err(FluxError::Agent(ref msg)) if !is_output_step => {
-                let mut tracker = budget.lock().await;
-                let phantom = tracker.spent_usd - pre_step_spent;
-                if phantom > 0.0 {
-                    tracker.refund(phantom);
-                }
-                drop(tracker);
                 warn!(step = %step.id, error = %msg, "agent failed; skipping step with placeholder");
                 skipped_step(
                     step,
@@ -810,6 +790,9 @@ impl Engine {
         let provider_name = step.provider.as_deref().unwrap_or("agent");
         info!(step = %step.id, provider = %provider_name, "executing agent step");
 
+        // Rendered before any budget charge, so a template error leaves no phantom charge.
+        let prompt = crate::template::render_prompt(&step.prompt, inputs, step_outputs)?;
+
         // Skipped when notional so it cannot warn about an unused cost_per_call_usd.
         let notional = self.is_notional(step);
         let estimated = if notional {
@@ -818,17 +801,26 @@ impl Engine {
             cost::resolve_cost(step, 1)
         };
         if !notional {
-            budget.lock().await.add(estimated)?;
+            budget.lock().await.precharge(estimated)?;
         }
 
-        let prompt = crate::template::render_prompt(&step.prompt, inputs, step_outputs)?;
-        let response = self
+        let called = self
             .agent_for(step)
             .run(AgentRequest {
                 task: prompt.clone(),
                 timeout_secs: step.timeout_secs.unwrap_or(300),
             })
-            .await?;
+            .await;
+        let response = match called {
+            Ok(response) => response,
+            // A failed call spent nothing, so its pre-charge goes back before the error travels on.
+            Err(e) => {
+                if !notional {
+                    budget.lock().await.refund(estimated);
+                }
+                return Err(e);
+            }
+        };
 
         // Prefer the agent's reported spend over the pre-charged estimate.
         let cost = response.cost_usd.unwrap_or(estimated);
@@ -917,7 +909,7 @@ impl Engine {
             cost::resolve_cost(step, 1)
         };
         if !notional {
-            budget.lock().await.add(per_call * n as f64)?;
+            budget.lock().await.precharge(per_call * n as f64)?;
         }
 
         let semaphore = Arc::new(Semaphore::new(step.max_concurrent.unwrap_or(3)));
@@ -1929,6 +1921,58 @@ step = "only"
         let mut budget = BudgetTracker::new(5.0);
         let err = engine.run(&wf, &HashMap::new(), &mut budget).await;
         assert!(err.is_err(), "no output step means nothing to salvage");
+        // The pre-charge for the call that failed came back: a failed run's tracker is read too.
+        assert_eq!(budget.spent_usd, 0.0);
+    }
+
+    // Each of these used to leave the pre-charge on the tracker for a call that was never made.
+    #[tokio::test]
+    async fn a_precharge_comes_back_when_its_call_never_happens() {
+        // A template error in a metered agent step: skipped before any call.
+        let wf: WorkflowFile = toml::from_str(
+            r#"
+[workflow]
+name = "t"
+[budget]
+max_usd = 5.0
+[[steps]]
+id = "broken"
+provider = "claude-code"
+cost_per_call_usd = 0.25
+prompt = "write about {{ topic.name.first }}"
+[[steps]]
+id = "synth"
+prompt = "combine {{ broken.output }}"
+depends_on = ["broken"]
+[output]
+step = "synth"
+"#,
+        )
+        .unwrap();
+        let engine = new_engine(Arc::new(MockLlm), Arc::new(MockAgent));
+        let mut budget = BudgetTracker::new(5.0);
+        let result = engine.run(&wf, &HashMap::new(), &mut budget).await.unwrap();
+        let broken = &result.step_results[0];
+        assert!(broken.skipped && broken.text().contains("template error"));
+        // Only the synth step's tokens: nothing of the $0.25.
+        assert!(result.spent_usd < 0.01, "{}", result.spent_usd);
+
+        // An output step whose own pre-charge is over the cap: skipped, and nothing was spent.
+        let wf = agent_only_workflow("provider = \"claude-code\"\ncost_per_call_usd = 0.50");
+        let engine = new_agents_only(Arc::new(MockAgent));
+        let mut budget = BudgetTracker::new(0.10);
+        let result = engine.run(&wf, &HashMap::new(), &mut budget).await.unwrap();
+        assert!(result.step_results[0].skipped);
+        assert_eq!(result.spent_usd, 0.0);
+
+        // The same for a fan-out over a static list, which the old refund did not cover.
+        let wf = agent_only_workflow(
+            "provider = \"claude-code\"\ncost_per_call_usd = 0.10\nparallel_items = [\"a\", \"b\", \"c\"]",
+        );
+        let mut budget = BudgetTracker::new(0.25);
+        let result = engine.run(&wf, &HashMap::new(), &mut budget).await.unwrap();
+        assert!(result.step_results[0].skipped);
+        assert_eq!(result.spent_usd, 0.0);
     }
 
     // The 503 outage that lost a 49-minute run: an output step failing must
