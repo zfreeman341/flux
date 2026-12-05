@@ -113,7 +113,7 @@ fn validate_accepts_api_fan_out_workflow() {
         .stdout(contains("is valid"));
 }
 
-// The offline example loads this file at run time, and CI compiles the example but never runs it.
+// Both offline examples load this file at run time, so a bad edit to it is caught here first.
 #[test]
 fn validate_accepts_typed_fan_out_workflow() {
     flux()

@@ -20,3 +20,6 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # Offline and free: each example checks its scripted replies against the workflow it loads.
+      - run: cargo run --example typed_fan_out
+      - run: cargo run --example eval

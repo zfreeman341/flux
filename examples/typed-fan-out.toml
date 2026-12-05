@@ -6,6 +6,11 @@
 #   flux run examples/typed-fan-out.toml
 # Or run the same file against a scripted model, offline and free:
 #   cargo run --example typed_fan_out
+#
+# The [[checks]] at the end say what a good run looks like. Count them over
+# several runs, for real or against a scripted model:
+#   flux eval examples/typed-fan-out.toml --runs 3
+#   cargo run --example eval
 
 [workflow]
 name = "typed-fan-out"
@@ -59,3 +64,22 @@ reach for it. Mention only the crates profiled above.
 
 [output]
 step = "summary"
+
+# Each key below is one line of the `flux eval` report, counted over every run.
+
+[[checks]]
+step = "profile"
+# Four crates are asked for; three rows leaves room for one lost item.
+min_rows = 3
+max_failed = 1
+
+[[checks]]
+step = "profile"
+# A reply with no JSON in it means the format instruction was ignored.
+max_unparsed = 0
+# The share of runs this table's keys must hold in; left out, it is every run.
+min_pass_rate = 0.8
+
+[[checks]]
+# No `step`, so this reads the final output.
+contains = ["serde", "tokio"]
