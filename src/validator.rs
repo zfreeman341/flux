@@ -11,6 +11,7 @@ pub fn validate_workflow(wf: &WorkflowFile) -> crate::Result<()> {
 pub fn validate_workflow_with(wf: &WorkflowFile, registry: &Registry) -> crate::Result<()> {
     check_budget(wf)?;
     check_mcp_servers(wf)?;
+    check_id_names(wf)?;
     check_unique_ids(wf)?;
     check_depends_on_refs(wf)?;
     check_no_cycles(wf)?;
@@ -138,6 +139,19 @@ fn check_budget(wf: &WorkflowFile) -> crate::Result<()> {
         return Err(FluxError::Config(
             "budget.max_usd must be greater than zero".into(),
         ));
+    }
+    Ok(())
+}
+
+// A step's id names its file in a run directory, so it has to be one plain file name.
+fn check_id_names(wf: &WorkflowFile) -> crate::Result<()> {
+    for step in &wf.steps {
+        if step.id.is_empty() || step.id.contains(['/', '\\']) {
+            return Err(FluxError::Config(format!(
+                "step id '{}' must be a plain name: not empty, and with no `/` or `\\` in it",
+                step.id
+            )));
+        }
     }
     Ok(())
 }
@@ -332,6 +346,18 @@ step = "a"
 "#,
             "duplicate step id",
         );
+    }
+
+    // `../summary` used to write the step's file over the run's own summary.md.
+    #[test]
+    fn rejects_a_step_id_that_is_not_a_plain_file_name() {
+        for id in ["fetch/parse", "../summary", "/tmp/out", "a\\b", ""] {
+            let src = format!(
+                "[workflow]\nname = \"t\"\n[budget]\nmax_usd = 1.0\n[[steps]]\nid = '{id}'\n\
+                 prompt = \"p\"\n[output]\nstep = '{id}'\n"
+            );
+            assert_rejects(&src, "must be a plain name");
+        }
     }
 
     #[test]
