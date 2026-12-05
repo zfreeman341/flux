@@ -48,8 +48,9 @@ impl Line {
 
 /// The fewest of `runs` that reach `min_pass_rate`.
 ///
-/// Counted up rather than computed with `ceil`: `0.7 * 10.0` is
-/// `7.000000000000001` in `f64`, which `ceil` would turn into 8 runs.
+/// Counted up rather than computed with `ceil`: `0.28 * 25.0` is
+/// `7.000000000000001` in `f64`, which `ceil` would turn into 8 runs when 7 of
+/// 25 already reaches the rate.
 fn required_passes(runs: usize, min_pass_rate: f64) -> usize {
     (0..=runs)
         .find(|&passed| passed as f64 / runs as f64 >= min_pass_rate)
@@ -268,8 +269,10 @@ min_pass_rate = 0.5
         // 2 of 3 is 0.666…, which is short of 0.67.
         assert_eq!(required_passes(3, 0.67), 3);
         assert_eq!(required_passes(3, 0.66), 2);
-        // The case `ceil` gets wrong: 0.7 * 10.0 is a hair over 7.
         assert_eq!(required_passes(10, 0.7), 7);
+        // The case `ceil` gets wrong: 0.28 * 25.0 is a hair over 7, and so is 0.07 * 100.0.
+        assert_eq!(required_passes(25, 0.28), 7);
+        assert_eq!(required_passes(100, 0.07), 7);
         // Any rate above zero needs at least one pass.
         assert_eq!(required_passes(4, 0.001), 1);
         assert_eq!(required_passes(1, 0.5), 1);
@@ -404,7 +407,7 @@ min_pass_rate = 0.5
         assert!(rendered.contains(&format!("  synth: contains \"{long}\"\n")));
     }
 
-    // Two rows on most calls, one row on its second, and an error on its third.
+    // Counts its calls, which is what lets one workflow come out differently from run to run.
     struct Unsteady {
         calls: AtomicUsize,
     }

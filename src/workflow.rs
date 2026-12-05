@@ -6,7 +6,12 @@ use serde_json::{Map, Value};
 use crate::artifact::Schema;
 use crate::registry::Registry;
 
+/// A workflow file, top level.
+///
+/// An unknown top-level table is an error: `[[check]]` for `[[checks]]` would
+/// otherwise parse as a workflow with one check fewer, and nothing would say so.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkflowFile {
     pub workflow: WorkflowMeta,
     pub budget: Budget,
@@ -349,7 +354,8 @@ pub struct Output {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Check {
-    /// The step the keys below read. Left out, they read the whole run.
+    /// The step the keys below read. Only `contains` and `max_cost_usd` may leave it
+    /// out, to read the final output and the whole run.
     pub step: Option<String>,
     /// Share of runs each key must hold in: above 0, at most 1, and 1 when left out.
     pub min_pass_rate: Option<f64>,

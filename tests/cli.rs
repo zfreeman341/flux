@@ -600,7 +600,7 @@ fn eval_refuses_a_workflow_that_appends_to_a_state_file() {
     let src = std::fs::read_to_string(&workflow).unwrap().replace(
         "[output]",
         &format!("appends_to = \"{}\"\n[output]", notes.display()),
-    ) + "\n[[checks]]\nstep = \"echo\"\nmin_rows = 1\n";
+    ) + "\n[[checks]]\nstep = \"echo\"\ncontains = [\"hello\"]\n";
     std::fs::write(&workflow, src).unwrap();
 
     flux()

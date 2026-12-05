@@ -20,6 +20,7 @@ pub use report::Report;
 use std::fmt;
 
 use crate::FluxError;
+use crate::artifact::Artifact;
 use crate::engine::{BranchTally, RunResult, StepResult, one_line, plural};
 use crate::workflow::{Check, Step, StepKindTag, WorkflowFile};
 
@@ -70,22 +71,29 @@ impl Assertion {
     /// Judges one run. `Err` says, in a sentence, what was found instead.
     pub(crate) fn check(&self, run: &RunResult) -> Result<(), String> {
         match &self.expectation {
-            Expectation::RunCost(max) => cost_at_most(*max, run.spent_usd + run.notional_usd),
+            Expectation::RunCost(max) => {
+                // A run that skipped a step cost less by doing less, which is not what a bound is for.
+                if let Some(step) = run.step_results.iter().find(|s| s.skipped) {
+                    return Err(skipped(step));
+                }
+                cost_at_most(*max, run.spent_usd + run.notional_usd)
+            }
             Expectation::Step { id, expect } => {
                 let Some(step) = run.step_results.iter().find(|s| s.id == *id) else {
                     return Err(format!("step '{id}' produced no result"));
                 };
                 // A skipped step spent and lost nothing, so every "at most" would hold on it.
                 if step.skipped {
-                    return Err(format!(
-                        "step '{id}' was skipped: {}",
-                        one_line(&step.text())
-                    ));
+                    return Err(skipped(step));
                 }
                 expect.check(step)
             }
         }
     }
+}
+
+fn skipped(step: &StepResult) -> String {
+    format!("step '{}' was skipped: {}", step.id, one_line(&step.text()))
 }
 
 impl StepExpectation {
@@ -103,11 +111,17 @@ impl StepExpectation {
                 self.counted(tally.rows_dropped <= *max, tally.rows_dropped)
             }
             Self::Contains(wanted) => {
-                let text = step.text().to_lowercase();
-                let missing: Vec<&String> = wanted
-                    .iter()
-                    .filter(|s| !text.contains(&s.to_lowercase()))
-                    .collect();
+                // A typed fan-out that parsed nothing falls back to text the engine wrote: item headers.
+                if !step.branches.is_empty() && matches!(step.output, Artifact::Text { .. }) {
+                    return Err(format!(
+                        "expected the text to contain {}, but no reply held JSON, so the step has \
+                         no rows to search",
+                        quoted(wanted)
+                    ));
+                }
+                let text = fold(&step.text());
+                let missing: Vec<&String> =
+                    wanted.iter().filter(|s| !text.contains(&fold(s))).collect();
                 if missing.is_empty() {
                     return Ok(());
                 }
@@ -133,9 +147,29 @@ fn cost_at_most(max_usd: f64, got_usd: f64) -> Result<(), String> {
     if got_usd <= max_usd + USD_EPSILON {
         return Ok(());
     }
+    // Four decimals, or as many as it takes for the two figures to differ on the page.
+    let places = [4, 6, 9]
+        .into_iter()
+        .find(|&places| format!("{max_usd:.places$}") != format!("{got_usd:.places$}"))
+        .unwrap_or(9);
     Err(format!(
-        "expected a cost of at most ${max_usd:.4}, got ${got_usd:.4}"
+        "expected a cost of at most ${max_usd:.places$}, got ${got_usd:.places$}"
     ))
+}
+
+// A bound too small for four decimals is shown as the file wrote it, not as `0.0000`.
+fn usd(amount: f64) -> String {
+    let rounded = format!("{amount:.4}");
+    if rounded.parse() == Ok(amount) {
+        rounded
+    } else {
+        amount.to_string()
+    }
+}
+
+// A character at a time: `str::to_lowercase` folds a word-final sigma differently from one mid-word.
+fn fold(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
 }
 
 // `{:?}` on a string adds the quotes and escapes a newline, so each one stays on its line.
@@ -152,7 +186,7 @@ impl fmt::Display for Assertion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.expectation {
             Expectation::Step { id, expect } => write!(f, "{id}: {expect}"),
-            Expectation::RunCost(max) => write!(f, "run costs at most ${max:.4}"),
+            Expectation::RunCost(max) => write!(f, "run costs at most ${}", usd(*max)),
         }
     }
 }
@@ -165,7 +199,7 @@ impl fmt::Display for StepExpectation {
             Self::MaxUnparsed(max) => write!(f, "at most {}", plural(*max, "unparsed item")),
             Self::MaxDroppedRows(max) => write!(f, "at most {}", plural(*max, "dropped row")),
             Self::Contains(wanted) => write!(f, "contains {}", quoted(wanted)),
-            Self::MaxCostUsd(max) => write!(f, "costs at most ${max:.4}"),
+            Self::MaxCostUsd(max) => write!(f, "costs at most ${}", usd(*max)),
         }
     }
 }
@@ -221,14 +255,25 @@ fn resolve(check: &Check, workflow: &WorkflowFile) -> Result<Vec<Assertion>, Str
                 step.id
             ));
         }
+        if let Some(rows) = fixed_rows(step) {
+            let never = if min <= rows { "fail" } else { "pass" };
+            return Err(format!(
+                "step '{}' always produces {}, one per call whether or not the call worked, so \
+                 `min_rows = {min}` could never {never}",
+                step.id,
+                plural(rows, "row")
+            ));
+        }
         found.push(on(step, StepExpectation::MinRows(min)));
     }
     if let Some(max) = check.max_failed {
         let step = fan_out(step, "max_failed")?;
+        below_item_count(step, max, "max_failed")?;
         found.push(on(step, StepExpectation::MaxFailed(max)));
     }
     if let Some(max) = check.max_unparsed {
         let step = typed_fan_out(step, "max_unparsed")?;
+        below_item_count(step, max, "max_unparsed")?;
         found.push(on(step, StepExpectation::MaxUnparsed(max)));
     }
     if let Some(max) = check.max_dropped_rows {
@@ -240,13 +285,34 @@ fn resolve(check: &Check, workflow: &WorkflowFile) -> Result<Vec<Assertion>, Str
             return Err("`contains` holds an empty string, which every text contains".into());
         }
         // With no step named it reads the final output, which is the output step's text.
-        let id = check.step.as_ref().unwrap_or(&workflow.output.step).clone();
-        let expect = StepExpectation::Contains(check.contains.clone());
-        found.push(Expectation::Step { id, expect });
+        let target = match step {
+            Some(step) => step,
+            None => {
+                let output = &workflow.output.step;
+                workflow
+                    .steps
+                    .iter()
+                    .find(|s| s.id == *output)
+                    .ok_or_else(|| format!("output step '{output}' does not match any step id"))?
+            }
+        };
+        // Its text is every reply under an `--- item ---` header the engine wrote, not replies alone.
+        if target.kind == StepKindTag::Agent && target.fans_out() && target.output_type.is_none() {
+            return Err(format!(
+                "step '{}' is a fan-out without `output_type`, so its text carries every item's \
+                 label and `contains` could hold on a label alone; read a step that uses its \
+                 output, or give it an `output_type`",
+                target.id
+            ));
+        }
+        found.push(on(
+            target,
+            StepExpectation::Contains(check.contains.clone()),
+        ));
     }
     if let Some(max) = check.max_cost_usd {
-        // Infinity is refused with NaN: nothing could ever cost more than it.
-        if !max.is_finite() || max < 0.0 {
+        // Infinity is refused with NaN: nothing could ever cost more than it. So is `-0.0`.
+        if !max.is_finite() || max.is_sign_negative() {
             return Err(format!(
                 "max_cost_usd must be a number, zero or more, got {max}"
             ));
@@ -313,6 +379,40 @@ fn typed_fan_out<'a>(step: Option<&'a Step>, key: &str) -> Result<&'a Step, Stri
     ))
 }
 
+// The size of a fan-out over a list written in the file, after `max_items` has cut it.
+fn static_items(step: &Step) -> Option<usize> {
+    if step.parallel_items.is_empty() {
+        return None;
+    }
+    let listed = step.parallel_items.len();
+    Some(step.max_items.map_or(listed, |cap| listed.min(cap)))
+}
+
+// A plain request or tool call yields one row per call, failed or not, so the file fixes the count.
+fn fixed_rows(step: &Step) -> Option<usize> {
+    // Exhaustive: a new step kind will not compile until it says whether its row count can vary.
+    let one_row_per_call = match step.kind {
+        // A probe decides its own rows, and a declared schema can drop some.
+        StepKindTag::Http => step.probe.is_none() && step.output_type.is_none(),
+        StepKindTag::Mcp => true,
+        StepKindTag::Agent | StepKindTag::Transform => false,
+    };
+    // Over `parallel_over` the count is the upstream's, which only a run can tell.
+    (one_row_per_call && step.parallel_over.is_none()).then(|| static_items(step).unwrap_or(1))
+}
+
+// A bound at or above the number of items holds even when every item is lost.
+fn below_item_count(step: &Step, max: usize, key: &str) -> Result<(), String> {
+    match static_items(step) {
+        Some(items) if max >= items => Err(format!(
+            "step '{}' fans out over {}, so `{key} = {max}` could never fail",
+            step.id,
+            plural(items, "item")
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn on(step: &Step, expect: StepExpectation) -> Expectation {
     Expectation::Step {
         id: step.id.clone(),
@@ -331,23 +431,53 @@ pub(crate) mod fixtures {
     use crate::engine::{Branch, BranchOutcome, RunResult, StepResult};
     use crate::workflow::WorkflowFile;
 
-    // One step of each shape the rules tell apart: typed fan-out, untyped fan-out, free, single.
+    // One step of each shape the rules tell apart, so every rule has a step it accepts and one it refuses.
     const BASE: &str = r#"
 [workflow]
 name = "t"
 [budget]
 max_usd = 1.0
+[mcp.servers.local]
+command = "mock-server"
 [[steps]]
 id = "fan"
 provider = "claude-code"
 prompt = "profile {{ item }}"
-parallel_items = ["a", "b", "c"]
+parallel_items = ["a", "b", "c", "d", "e"]
 output_type = "record"
 [[steps]]
 id = "loose"
 provider = "claude-code"
 prompt = "describe {{ item }}"
 parallel_items = ["a", "b"]
+[[steps]]
+id = "api"
+prompt = "profile {{ item.n }}"
+parallel_over = "fan"
+depends_on = ["fan"]
+output_type = "record"
+[[steps]]
+id = "pages"
+kind = "http"
+url = "https://example.com/{{ item }}"
+parallel_items = ["a", "b"]
+[[steps]]
+id = "feed"
+kind = "http"
+url = "https://example.com/{{ item.n }}"
+parallel_over = "fan"
+depends_on = ["fan"]
+[[steps]]
+id = "sifted"
+kind = "http"
+url = "https://example.com/{{ item }}"
+parallel_items = ["a", "b"]
+output_type = "record"
+[[steps]]
+id = "tool"
+kind = "mcp"
+server = "local"
+tool = "echo"
 [[steps]]
 id = "tidy"
 kind = "transform"
@@ -418,7 +548,7 @@ mod tests {
     use super::*;
     use crate::engine::BranchOutcome;
 
-    // The single assertion a one-key table resolves to.
+    // Panics on more than one line, so each test judges exactly the key its table names.
     fn only(table: &str) -> Assertion {
         let mut all = assertions(&workflow(&format!("[[checks]]\n{table}"))).unwrap();
         assert_eq!(all.len(), 1, "{all:?}");
@@ -434,6 +564,8 @@ mod tests {
         let check = only("step = \"fan\"\nmin_rows = 2");
         assert_eq!(check.to_string(), "fan: at least 2 rows");
         assert_eq!(check.check(&run_of(vec![records("fan", 2)])), Ok(()));
+        // Past the bound as well as on it: `==` in place of `>=` must not pass.
+        assert_eq!(check.check(&run_of(vec![records("fan", 3)])), Ok(()));
         assert_eq!(
             check.check(&run_of(vec![records("fan", 1)])),
             fails("expected at least 2 rows, got 1")
@@ -479,6 +611,9 @@ mod tests {
         for (key, lost, found) in cases {
             let at_the_bound = only(&format!("step = \"fan\"\n{key} = {lost}"));
             assert_eq!(at_the_bound.check(&run), Ok(()), "{key}");
+            // Room to spare as well: `==` in place of `<=` must not pass.
+            let one_over = only(&format!("step = \"fan\"\n{key} = {}", lost + 1));
+            assert_eq!(one_over.check(&run), Ok(()), "{key}");
             let one_under = only(&format!("step = \"fan\"\n{key} = {}", lost - 1));
             assert_eq!(one_under.check(&run), fails(found), "{key}");
         }
@@ -498,6 +633,32 @@ mod tests {
         assert_eq!(
             check.check(&run_of(vec![text("synth", "only serde here")])),
             fails(r#"expected the text to contain "tokio", "clap", but it does not"#)
+        );
+    }
+
+    // "ΟΔΟΣ" lowercases to "οδος" on its own but to "οδοσ…" inside a longer word.
+    #[test]
+    fn contains_finds_a_verbatim_string_whatever_follows_it() {
+        let check = only("step = \"synth\"\ncontains = [\"ΟΔΟΣ\"]");
+        assert_eq!(check.check(&run_of(vec![text("synth", "ΟΔΟΣΑ")])), Ok(()));
+        assert_eq!(check.check(&run_of(vec![text("synth", "οδοσα")])), Ok(()));
+    }
+
+    // The fallback text is headed by item labels, so the label must not satisfy the check.
+    #[test]
+    fn contains_fails_on_a_typed_fan_out_that_parsed_no_rows() {
+        let check = only("step = \"fan\"\ncontains = [\"serde\"]");
+        let mut fan = text("fan", "--- serde ---\nI cannot help with that.");
+        fan.branches = vec![branch(
+            "serde",
+            BranchOutcome::Unparsed("I cannot help with that.".into()),
+        )];
+        assert_eq!(
+            check.check(&run_of(vec![fan])),
+            fails(
+                "expected the text to contain \"serde\", but no reply held JSON, so the step \
+                 has no rows to search"
+            )
         );
     }
 
@@ -530,6 +691,32 @@ mod tests {
         assert_eq!(
             check.check(&run_of(vec![fan])),
             fails("expected a cost of at most $0.3000, got $0.3100")
+        );
+    }
+
+    #[test]
+    fn a_cost_failure_shows_enough_decimals_to_tell_the_figures_apart() {
+        let check = only("step = \"fan\"\nmax_cost_usd = 0.05");
+        let mut fan = records("fan", 1);
+        fan.cost_usd = 0.05003;
+        assert_eq!(
+            check.check(&run_of(vec![fan])),
+            fails("expected a cost of at most $0.050000, got $0.050030")
+        );
+        // A bound below four decimals is labelled as written, not as $0.0000.
+        let tiny = only("step = \"fan\"\nmax_cost_usd = 0.00002");
+        assert_eq!(tiny.to_string(), "fan: costs at most $0.00002");
+    }
+
+    // The run cost less because it did less: that is not the bound being met.
+    #[test]
+    fn run_cost_fails_on_a_run_that_skipped_a_step() {
+        let check = only("max_cost_usd = 0.5");
+        let mut fan = text("fan", "[SKIPPED — budget limit reached.]");
+        fan.skipped = true;
+        assert_eq!(
+            check.check(&run_of(vec![fan, text("synth", "x")])),
+            fails("step 'fan' was skipped: [SKIPPED — budget limit reached.]")
         );
     }
 
@@ -622,8 +809,18 @@ max_cost_usd = 1
             "step = \"tidy\"\nmin_rows = 1",
             // An untyped fan-out still records which items failed.
             "step = \"loose\"\nmax_failed = 0",
+            // One short of the item count can still fail.
+            "step = \"fan\"\nmax_failed = 4\nmax_unparsed = 4",
+            // A fan-out with no `provider` runs on the API and records branches like any other.
+            "step = \"api\"\nmax_failed = 0\nmax_unparsed = 0\nmax_dropped_rows = 0",
+            // Over `parallel_over` the number of requests is the upstream's, so the count can vary.
+            "step = \"feed\"\nmin_rows = 1",
+            // A declared schema can drop rows, so the file no longer fixes how many come out.
+            "step = \"sifted\"\nmin_rows = 1",
             "step = \"synth\"\nmax_cost_usd = 0.1",
-            "step = \"loose\"\ncontains = [\"x\"]",
+            // A typed fan-out's text is its rows, which carry no item headers.
+            "step = \"fan\"\ncontains = [\"x\"]",
+            "step = \"pages\"\ncontains = [\"x\"]",
         ];
         for table in tables {
             let wf = workflow(&format!("[[checks]]\n{table}"));
@@ -687,6 +884,36 @@ max_cost_usd = 1
                 "step = \"tidy\"\nmax_unparsed = 0",
                 "step 'tidy' is not an agent or API fan-out, so `max_unparsed` could never fail",
             ),
+            // An HTTP fan-out fans out, but keeps each item's status in its row, not in a branch.
+            (
+                "step = \"pages\"\nmax_failed = 0",
+                "step 'pages' is not an agent or API fan-out, so `max_failed` could never fail",
+            ),
+            (
+                "step = \"fan\"\nmax_failed = 5",
+                "step 'fan' fans out over 5 items, so `max_failed = 5` could never fail",
+            ),
+            (
+                "step = \"fan\"\nmax_unparsed = 9",
+                "step 'fan' fans out over 5 items, so `max_unparsed = 9` could never fail",
+            ),
+            (
+                "step = \"pages\"\nmin_rows = 2",
+                "step 'pages' always produces 2 rows, one per call whether or not the call worked, \
+                 so `min_rows = 2` could never fail",
+            ),
+            (
+                "step = \"pages\"\nmin_rows = 3",
+                "so `min_rows = 3` could never pass",
+            ),
+            (
+                "step = \"tool\"\nmin_rows = 1",
+                "step 'tool' always produces 1 row, one per call",
+            ),
+            (
+                "step = \"loose\"\ncontains = [\"x\"]",
+                "step 'loose' is a fan-out without `output_type`, so its text carries every item's label",
+            ),
             (
                 "step = \"loose\"\nmax_unparsed = 0",
                 "step 'loose' has no `output_type`, so `max_unparsed` could never fail",
@@ -704,6 +931,7 @@ max_cost_usd = 1
                 "max_cost_usd must be a number, zero or more, got -0.5",
             ),
             ("max_cost_usd = inf", "zero or more, got inf"),
+            ("max_cost_usd = -0.0", "zero or more, got -0"),
             ("max_cost_usd = nan", "zero or more, got NaN"),
             (
                 "step = \"tidy\"\nmax_cost_usd = 0.1",
@@ -760,6 +988,43 @@ max_cost_usd = 0.1
             .unwrap_err()
             .to_string();
         assert!(err.contains("unknown field `min_row`"), "{err}");
+    }
+
+    // `[[check]]` used to parse as a workflow with one check fewer, and the eval then said PASS.
+    #[test]
+    fn a_misspelled_table_name_is_a_parse_error() {
+        let src = "[workflow]\nname = \"t\"\n[budget]\nmax_usd = 1.0\n[[steps]]\nid = \"a\"\n\
+                   prompt = \"p\"\n[output]\nstep = \"a\"\n[[check]]\ncontains = [\"x\"]";
+        let err = toml::from_str::<WorkflowFile>(src).unwrap_err().to_string();
+        assert!(err.contains("unknown field `check`"), "{err}");
+    }
+
+    // The same check is refused when no step is named and the output step is the untyped fan-out.
+    #[test]
+    fn contains_without_a_step_is_refused_when_the_output_is_an_untyped_fan_out() {
+        let wf: WorkflowFile = toml::from_str(
+            r#"
+[workflow]
+name = "t"
+[budget]
+max_usd = 1.0
+[[steps]]
+id = "research"
+provider = "claude-code"
+prompt = "look into {{ item }}"
+parallel_items = ["serde", "tokio"]
+[output]
+step = "research"
+[[checks]]
+contains = ["serde"]
+"#,
+        )
+        .unwrap();
+        let err = assertions(&wf).unwrap_err().to_string();
+        assert!(
+            err.contains("check 1: step 'research' is a fan-out without `output_type`"),
+            "{err}"
+        );
     }
 
     #[test]
