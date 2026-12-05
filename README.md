@@ -125,7 +125,7 @@ namespaced (`{{ find.output }}`).
 |---|---|
 | `flux run <file>` | Execute a workflow. `--input k=v` and `--input-file k=path` bind inputs; `--output path` redirects the result. |
 | `flux eval <file>` | Run a workflow `--runs N` times (default 3) and count how often each of its `[[checks]]` held. Exits 1 if any check is below its pass rate. See [Evaluating a workflow](#evaluating-a-workflow). |
-| `flux validate <file>` | Parse + static checks (unique ids, dangling deps, cycles, provider names, checks that could never pass or fail) without spending anything. |
+| `flux validate <file>` | Parse + static checks (unknown top-level tables, step ids, dangling deps, cycles, provider names, checks that could never pass or fail) without spending anything. |
 | `flux explain <file>` | Show the execution plan with a per-step and total cost estimate. No API calls. |
 | `flux list-models` | The supported model shorthand. |
 
@@ -279,7 +279,7 @@ An unknown `output_type`, `transform`, or `probe` name is rejected by
 
 | Field | Meaning |
 |---|---|
-| `id` | Unique step name; other steps reference it in `depends_on` and templates. |
+| `id` | Unique step name; other steps reference it in `depends_on` and templates. It is also the step's file name in a run directory, so it cannot be empty or hold a path separator. |
 | `kind` | `agent` (default), `http`, `mcp`, or `transform`. |
 | `url` / `method` / `body` / `headers` | Request definition for `kind = "http"`. `url` and `body` are templates. |
 | `probe` | A registered multi-request routine for `kind = "http"`, for lookups that are not one request per item. None are built in. |
@@ -354,7 +354,7 @@ FAIL: 3/4 checks met their pass rate
 
 | Key | Reads | Holds for a run when |
 |---|---|---|
-| `step` | | Names the step the table's other keys read. Left out, they read the whole run. |
+| `step` | | Names the step the table's other keys read. Only `contains` and `max_cost_usd` may leave it out, to read the final output and the whole run. |
 | `min_rows` | a step that produces records | it produced at least this many rows |
 | `max_failed` | an agent or API fan-out | at most this many items failed |
 | `max_unparsed` | a fan-out with `output_type` | at most this many replies held no JSON |
@@ -365,6 +365,19 @@ FAIL: 3/4 checks met their pass rate
 
 The three fan-out keys count [branch outcomes](#branch-outcomes).
 
+What two of the keys read, more exactly:
+
+- `contains` is a plain substring search over the step's text. For records
+  that is the rows as JSON. For an API step that searched the web it includes
+  the `Sources:` list. A fan-out with no `output_type` is refused, because its
+  text carries every item's label under an `--- item ---` header and a wanted
+  string could match a label alone; check the step that reads it, or give the
+  fan-out an `output_type`.
+- `max_cost_usd` reads the cost flux recorded: token cost for an API step, the
+  figure the `claude` CLI reports, the step's own `cost_per_call_usd` for
+  `hermes`, and nothing for `cursor`, which reports no cost. A cost bound only
+  says a run was not expensive, so pair it with a check that the work was done.
+
 How a report is scored:
 
 - Each key is its own line with its own count. `Needs` is the fewest runs that
@@ -374,14 +387,25 @@ How a report is scored:
   crashes four times in five reads 1/5, not 1/1.
 - A check on a step the engine skipped fails for that run. A skipped step
   spends nothing and loses nothing, so it would otherwise pass every "at most".
-- `flux eval` exits 1 when any line is below what it needs, so it can gate a
-  CI job.
+  For the same reason a run-level `max_cost_usd` fails on a run that skipped
+  any step.
+- `flux eval` exits 1 when any line is below what it needs, so it can gate CI.
 
-`flux validate` refuses a check that could never pass or never fail: an unknown
-step, `min_rows` on a step that only produces text, a fan-out key on a step
-that does not fan out, a cost bound on a step that is always free. A misspelled
-key is a parse error, since a check that silently checks nothing is worse than
-no check.
+`flux validate` refuses the checks it can tell could never pass or never fail:
+
+- an unknown step, or a table with no key to check;
+- `min_rows` on a step that only produces text, or on a plain HTTP request or
+  MCP call whose row count the file fixes (one row per call, failed or not);
+- a fan-out key on a step that is not an agent or API fan-out, or
+  `max_unparsed` and `max_dropped_rows` on one with no `output_type`;
+- `max_failed` or `max_unparsed` at or above the length of a `parallel_items`
+  list;
+- a cost bound on a step that is always free.
+
+A misspelled key, or a misspelled table name such as `[[check]]`, is a parse
+error, since a check that silently checks nothing is worse than no check. The
+rules cannot see everything: a cost bound on a `cursor` step, for one, is
+accepted and always holds.
 
 What an eval costs and touches:
 
@@ -391,9 +415,12 @@ What an eval costs and touches:
 - Every run is a real run: HTTP requests are sent and MCP tools are called once
   per run. A workflow with an `appends_to` step is refused, because it would
   append to its state file once per run.
-- Artifacts go to `.flux-runs/<timestamp>-eval/`: `eval.md`, rewritten after
-  each run so an interrupted eval keeps what it measured, and one `run-N/`
-  directory per run. Nothing is written to `outputs/`.
+- Each eval gets a directory of its own, `.flux-runs/<timestamp>-eval/` (with
+  a numeric suffix if that name is taken), and does not start if it cannot
+  create it. It holds `eval.md`, rewritten after each run so an interrupted
+  eval keeps what it measured, and one `run-N/` directory per run. A run that
+  failed outright leaves its whole error in `run-N/error.txt`; the report
+  keeps one line of it. Nothing is written to `outputs/`.
 
 Every check is counted or matched, so judging a run is free and gives the same
 answer every time. That is the limit of them too: a check can tell you a
@@ -471,7 +498,9 @@ declares which kind it is (`Billing::Metered` or `Billing::Notional`); only
 metered spend is real money and only metered spend can trip the ceiling.
 
 **Partial failure is expected, not fatal.** A fan-out call that fails is
-skipped and the run continues on what survived. What the next step
+skipped and the run continues on what survived. A fan-out over a step that was
+itself skipped is skipped too, with no call, instead of running on the skip
+note. What the next step
 sees depends on the fan-out. Without an `output_type` it gets every item's
 text, with a `[FAILED: …]` note where a call failed, so a synthesizer can write
 around the gap. With one it gets only the rows that were kept, so a failed item
