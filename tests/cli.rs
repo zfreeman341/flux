@@ -260,12 +260,12 @@ fn mcp_only_workflow_runs_without_anthropic_api_key() {
         .stderr(contains("spent $0.0000"));
 }
 
-// Writes a stub `claude` into `dir` and returns a PATH that finds it first, so no model is called.
+// Writes a stub agent CLI into `dir` and returns a PATH that finds it first, so no model is called.
 #[cfg(unix)]
-fn stub_claude(dir: &std::path::Path, script: &str) -> String {
+fn stub_cli(dir: &std::path::Path, name: &str, script: &str) -> String {
     use std::os::unix::fs::PermissionsExt;
 
-    let stub = dir.join("claude");
+    let stub = dir.join(name);
     std::fs::write(&stub, script).unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     format!(
@@ -281,8 +281,9 @@ fn stub_claude(dir: &std::path::Path, script: &str) -> String {
 fn run_reports_fan_out_items_that_were_lost() {
     let temp = tempfile::tempdir().unwrap();
     // Answers `serde` with the JSON the prompt asks for and every other prompt with prose.
-    let path = stub_claude(
+    let path = stub_cli(
         temp.path(),
+        "claude",
         r#"#!/bin/sh
 prompt=$(cat)
 case "$prompt" in
@@ -368,8 +369,9 @@ contains = ["serde"]
 #[test]
 fn eval_passes_when_every_check_holds_on_every_run() {
     let temp = tempfile::tempdir().unwrap();
-    let path = stub_claude(
+    let path = stub_cli(
         temp.path(),
+        "claude",
         r#"#!/bin/sh
 prompt=$(cat)
 case "$prompt" in
@@ -388,6 +390,10 @@ esac
         .args(["eval", workflow.to_str().unwrap(), "--runs", "2"])
         .assert()
         .success()
+        // Said before the first call, so the size of the bill is known up front.
+        .stderr(contains(
+            "Evaluating 'eval-test': 2 runs, each with its own $1.00 budget ($2.00 in all)",
+        ))
         .stderr(contains("run 2/2: 3/3 checks held"))
         .stdout(contains("profile: at least 2 rows"))
         .stdout(contains("PASS: 3/3 checks met their pass rate"));
@@ -399,8 +405,9 @@ esac
 fn eval_exits_one_with_the_table_when_a_check_falls_short() {
     let temp = tempfile::tempdir().unwrap();
     // `tokio` comes back as prose, so every run is one row short and has one unparsed reply.
-    let path = stub_claude(
+    let path = stub_cli(
         temp.path(),
+        "claude",
         r#"#!/bin/sh
 prompt=$(cat)
 case "$prompt" in
@@ -446,6 +453,127 @@ esac
     assert!(eval_dir.join("run-1/summary.md").exists());
     assert!(eval_dir.join("run-2/steps/profile.md").exists());
     assert!(!temp.path().join("outputs").exists());
+}
+
+// A run that ends in an error satisfies nothing, and the runs after it still count.
+#[cfg(unix)]
+#[test]
+fn eval_counts_a_run_that_failed_outright_against_every_check() {
+    let temp = tempfile::tempdir().unwrap();
+    // The first summary call fails; the marker file it leaves lets every later one succeed.
+    let path = stub_cli(
+        temp.path(),
+        "claude",
+        r#"#!/bin/sh
+prompt=$(cat)
+case "$prompt" in
+  *"Crate: serde"*) echo '{"crate": "serde"}' ;;
+  *"Crate: tokio"*) echo '{"crate": "tokio"}' ;;
+  *)
+    if [ ! -f "$0.failed-once" ]; then
+      touch "$0.failed-once"
+      echo 'model overloaded' >&2
+      exit 1
+    fi
+    echo 'serde and tokio are both profiled.' ;;
+esac
+"#,
+    );
+    let workflow = write_eval_workflow(temp.path());
+
+    flux()
+        .current_dir(temp.path())
+        .env("PATH", path)
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(["eval", workflow.to_str().unwrap(), "--runs", "2"])
+        .assert()
+        .code(1)
+        .stderr(contains("run 1/2: failed: agent error"))
+        .stderr(contains("run 2/2: 3/3 checks held"))
+        // One pass in two runs, not one in one.
+        .stdout(contains(
+            "profile: at least 2 rows              1/2    2/2  FAIL",
+        ))
+        .stdout(contains(
+            "Runs that failed outright (each counts against every check):\n  run 1: agent error: 'claude' exited with",
+        ))
+        .stdout(contains("model overloaded"))
+        .stdout(contains("FAIL: 0/3 checks met their pass rate"));
+
+    let eval_dir = std::fs::read_dir(temp.path().join(".flux-runs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    // The failed run keeps the step that finished before it died, in its own directory.
+    assert!(eval_dir.join("run-1/steps/profile.md").exists());
+    assert!(!eval_dir.join("run-1/summary.md").exists());
+    assert!(eval_dir.join("run-2/summary.md").exists());
+}
+
+// `hermes` bills as metered spend, so this is the one stub whose runs draw on the budget.
+#[cfg(unix)]
+#[test]
+fn eval_gives_every_run_the_whole_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = stub_cli(temp.path(), "hermes", "#!/bin/sh\necho 'ok'\n");
+    let workflow = temp.path().join("metered.toml");
+    // One $0.40 call fits a $0.50 budget; a second on the same tracker would not.
+    std::fs::write(
+        &workflow,
+        r#"
+[workflow]
+name = "metered"
+[budget]
+max_usd = 0.50
+[[steps]]
+id = "only"
+provider = "hermes"
+cost_per_call_usd = 0.40
+prompt = "say ok"
+[output]
+step = "only"
+
+[[checks]]
+contains = ["ok"]
+max_cost_usd = 0.45
+"#,
+    )
+    .unwrap();
+
+    flux()
+        .current_dir(temp.path())
+        .env("PATH", path)
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(["eval", workflow.to_str().unwrap()])
+        .assert()
+        .success()
+        .stderr(contains("each with its own $0.50 budget ($1.50 in all)"))
+        .stdout(contains("3 runs in "))
+        .stdout(contains(", cost $1.2000\n"))
+        .stdout(contains("PASS: 2/2 checks met their pass rate"));
+}
+
+// With no agent CLI on PATH, a check that regressed here could not reach a model.
+#[test]
+fn eval_requires_declared_inputs_as_run_does() {
+    let temp = tempfile::tempdir().unwrap();
+    let workflow = write_eval_workflow(temp.path());
+    let src = std::fs::read_to_string(&workflow).unwrap()
+        + "\n[inputs]\ntopic = { description = \"what to profile\" }\n";
+    std::fs::write(&workflow, src).unwrap();
+
+    flux()
+        .current_dir(temp.path())
+        .env("PATH", temp.path())
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(["eval", workflow.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(contains("missing required input"))
+        .stderr(contains("topic"));
+    assert!(!temp.path().join(".flux-runs").exists());
 }
 
 // The MCP fixture is free, so a refusal that regressed could not spend anything here.
