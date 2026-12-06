@@ -28,7 +28,10 @@ You found these papers on the topic of {{ topic }}:
 
 {{ find.output }}
 
-Compare them directly. Cover:
+Compare the papers directly, relying only on these notes:
+- Do not add facts about these papers that do not appear in the notes.
+
+Cover:
 1. What problem does each paper solve, and how?
 2. How do their approaches differ in methodology?
 3. Key results — where does each excel?
