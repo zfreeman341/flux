@@ -10,6 +10,9 @@ use crate::{
     provider::{AgentProvider, AgentRequest, AgentResponse, Billing},
 };
 
+/// Turns a step's declared tools into CLI flags.
+type ToolArgs = fn(&[String]) -> Vec<String>;
+
 /// Shells out to any agent CLI as `binary [args...] "<task>"`, capturing stdout.
 pub struct CliAgentProvider {
     binary: String,
@@ -17,6 +20,8 @@ pub struct CliAgentProvider {
     args: Vec<String>,
     scrub_api_key: bool,
     task_via_stdin: bool,
+    // Turns a step's declared tools into CLI flags; None for CLIs that cannot restrict tools.
+    tool_args: Option<ToolArgs>,
 }
 
 impl CliAgentProvider {
@@ -26,6 +31,7 @@ impl CliAgentProvider {
             args,
             scrub_api_key: false,
             task_via_stdin: false,
+            tool_args: None,
         }
     }
 
@@ -44,8 +50,14 @@ impl CliAgentProvider {
         self
     }
 
+    /// The `claude` CLI in print mode, stripped to what a workflow step needs.
+    ///
+    /// By default every call carries Claude Code's own system prompt, ~20 tool
+    /// definitions, the user's MCP servers and the working directory's CLAUDE.md:
+    /// about 15k tokens before the task. The flags below drop all of that, and
+    /// each call is granted only the tools its step declares.
     pub fn claude_code() -> Self {
-        Self::new(
+        let mut provider = Self::new(
             "claude",
             vec![
                 "-p".to_string(),
@@ -56,14 +68,25 @@ impl CliAgentProvider {
                     "--model={}",
                     std::env::var("FLUX_CLAUDE_MODEL").unwrap_or_else(|_| "sonnet".to_string())
                 ),
-                // Must be --flag=value; the variadic space form swallows the task string.
-                "--allowedTools=WebFetch,WebSearch".to_string(),
+                // Default thinking spent ~1,200 tokens a call and cost 4x on a scoring
+                // step, for the same judgments. FLUX_CLAUDE_EFFORT overrides it.
+                format!(
+                    "--effort={}",
+                    std::env::var("FLUX_CLAUDE_EFFORT").unwrap_or_else(|_| "low".to_string())
+                ),
                 // Wraps the reply in an envelope carrying total_cost_usd.
                 "--output-format=json".to_string(),
+                format!("--system-prompt={CLAUDE_SYSTEM_PROMPT}"),
+                "--strict-mcp-config".to_string(),
+                // Empty: no user or project settings, which also keeps CLAUDE.md out.
+                "--setting-sources=".to_string(),
+                "--no-session-persistence".to_string(),
             ],
         )
         .without_api_key()
-        .task_via_stdin()
+        .task_via_stdin();
+        provider.tool_args = Some(claude_tool_args);
+        provider
     }
 
     pub fn hermes() -> Self {
@@ -119,6 +142,9 @@ impl AgentProvider for CliAgentProvider {
             command.env_remove("ANTHROPIC_API_KEY");
         }
         command.args(&self.args);
+        if let Some(tool_args) = self.tool_args {
+            command.args(tool_args(&request.tools));
+        }
         if self.task_via_stdin {
             command.stdin(Stdio::piped());
         } else {
@@ -209,6 +235,31 @@ impl AgentProvider for CliAgentProvider {
     }
 }
 
+const CLAUDE_SYSTEM_PROMPT: &str = "You are a careful assistant running one step of an automated \
+     workflow. Follow the task's output format exactly. Use a tool only when the task needs \
+     information you do not have.";
+
+/// Maps workflow tool names to the `claude` CLI's built-in tools.
+///
+/// Only the managed web tools have a counterpart; any other name is dropped, so a
+/// workflow can never hand an agent the CLI's shell or file-editing tools. Both flags are `--flag=value`: the CLI declares them variadic, so the space
+/// form would swallow the task string. An empty `--tools=` disables every tool.
+fn claude_tool_args(tools: &[String]) -> Vec<String> {
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|t| match t.as_str() {
+            "web_search" => Some("WebSearch"),
+            "web_fetch" => Some("WebFetch"),
+            _ => None,
+        })
+        .collect();
+    let list = names.join(",");
+    if list.is_empty() {
+        return vec!["--tools=".to_string()];
+    }
+    vec![format!("--tools={list}"), format!("--allowedTools={list}")]
+}
+
 /// Reads text and cost from a claude-code JSON envelope, falling back to plain stdout.
 ///
 /// Untyped on purpose: only two fields matter, and an envelope change should not break
@@ -232,6 +283,27 @@ fn parse_agent_output(stdout: &str) -> (String, Option<f64>, bool) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_step_without_tools_gets_none() {
+        assert_eq!(claude_tool_args(&[]), vec!["--tools="]);
+    }
+
+    #[test]
+    fn workflow_tool_names_map_to_cli_tools() {
+        let tools = vec![
+            "web_search".to_string(),
+            "Bash".to_string(),
+            "web_fetch".to_string(),
+        ];
+        assert_eq!(
+            claude_tool_args(&tools),
+            vec![
+                "--tools=WebSearch,WebFetch",
+                "--allowedTools=WebSearch,WebFetch"
+            ]
+        );
+    }
+
     // A timed-out call used to leave its process running, past the run and past flux's own exit.
     #[cfg(unix)]
     #[tokio::test]
@@ -246,6 +318,7 @@ mod tests {
             .run(AgentRequest {
                 task: "ignored".into(),
                 timeout_secs: 0,
+                tools: vec![],
             })
             .await;
         assert!(

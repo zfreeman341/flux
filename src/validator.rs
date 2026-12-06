@@ -140,6 +140,11 @@ fn check_budget(wf: &WorkflowFile) -> crate::Result<()> {
             "budget.max_usd must be greater than zero".into(),
         ));
     }
+    if wf.budget.max_notional_usd.is_some_and(|cap| cap <= 0.0) {
+        return Err(FluxError::Config(
+            "budget.max_notional_usd must be greater than zero".into(),
+        ));
+    }
     Ok(())
 }
 

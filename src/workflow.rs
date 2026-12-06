@@ -57,6 +57,9 @@ pub struct WorkflowMeta {
 #[derive(Debug, Deserialize)]
 pub struct Budget {
     pub max_usd: f64,
+    /// Cap on subscription-billed (notional) spend. Once reached, no further agent
+    /// call starts; calls in flight finish. Absent means notional spend is uncapped.
+    pub max_notional_usd: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]

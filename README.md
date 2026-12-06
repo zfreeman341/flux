@@ -76,6 +76,15 @@ env -u ANTHROPIC_API_KEY flux run my-agent-workflow.toml
 
 Mixed workflows work too — API steps use the key, agent steps don't see it.
 
+Each `claude` call is also stripped down: flux replaces Claude Code's own system
+prompt with a short one, loads no MCP servers, settings or `CLAUDE.md`, and
+grants only the tools the step lists in `tools`. That removes ~15k tokens of
+overhead from every call, so a step that needs the web must say so with
+`tools = ["web_search", "web_fetch"]`, exactly as an API step does.
+Calls also run at `--effort=low` (override with `FLUX_CLAUDE_EFFORT`, as
+`FLUX_CLAUDE_MODEL` overrides the model): on a scoring step the default effort
+spent ~1,200 thinking tokens a call for the same judgments.
+
 ## A workflow, annotated
 
 ```toml
@@ -290,7 +299,7 @@ An unknown `output_type`, `transform`, or `probe` name is rejected by
 | `model` | Anthropic model id (default `claude-sonnet-4-6`). |
 | `prompt` | minijinja template for the step's prompt. |
 | `depends_on` | Steps that must finish first; their outputs become template variables. |
-| `tools` | Managed server tools: `web_search`, `web_fetch`. |
+| `tools` | Managed server tools: `web_search`, `web_fetch`. A `claude-code` step gets these and nothing else; `cursor` and `hermes` ignore the list. |
 | `max_tool_calls` | Cap on tool invocations per step (default 5). |
 | `max_tokens` | Output token budget per call (default 8096). Raise for long synthesis steps — hitting the cap is flagged with a visible `[NOTE: ...]` marker. |
 | `provider` | `anthropic` (default, direct API) or an agent CLI: `claude-code`, `cursor`, `hermes`. Agent steps bill the CLI's own login, not your API key. |
@@ -498,7 +507,10 @@ agent still reports what its work *would* have cost on the API. Charging that
 figure to the cap would abort runs that cost nothing, so it accumulates as
 notional spend, reported for visibility and never enforced. The provider
 declares which kind it is (`Billing::Metered` or `Billing::Notional`); only
-metered spend is real money and only metered spend can trip the ceiling.
+metered spend is real money and only metered spend can trip `max_usd`.
+A subscription still has usage limits, so `[budget] max_notional_usd` caps the
+notional figure separately: once it is reached no further agent call starts,
+calls in flight finish, and a fan-out keeps the branches it completed.
 
 **Partial failure is expected, not fatal.** A fan-out call that fails is
 skipped and the run continues on what survived. A fan-out over a step that was

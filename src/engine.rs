@@ -827,7 +827,9 @@ impl Engine {
         } else {
             cost::resolve_cost(step, 1)
         };
-        if !notional {
+        if notional {
+            budget.lock().await.check_notional()?;
+        } else {
             budget.lock().await.precharge(estimated)?;
         }
 
@@ -836,6 +838,7 @@ impl Engine {
             .run(AgentRequest {
                 task: prompt.clone(),
                 timeout_secs: step.timeout_secs.unwrap_or(300),
+                tools: step.tools.clone(),
             })
             .await;
         let response = match called {
@@ -943,6 +946,7 @@ impl Engine {
         let agent = Arc::clone(self.agent_for(step));
         let step_id = step.id.clone();
         let timeout_secs = step.timeout_secs.unwrap_or(300);
+        let tools = step.tools.clone();
 
         let futures: Vec<_> = item_prompts
             .into_iter()
@@ -950,16 +954,28 @@ impl Engine {
                 let sem = Arc::clone(&semaphore);
                 let agent = Arc::clone(&agent);
                 let step_id = step_id.clone();
+                let tools = tools.clone();
                 async move {
                     // Bound to a name so the permit lives for the whole block, not one line.
                     let _permit = sem.acquire().await.unwrap();
+                    // Checked per call, after the permit: spend from calls that just finished counts.
+                    if notional && let Err(e) = budget.lock().await.check_notional() {
+                        return (item, Err(e));
+                    }
                     info!(step = %step_id, item = %item, "agent call start");
                     let result = agent
                         .run(AgentRequest {
                             task: prompt,
                             timeout_secs,
+                            tools,
                         })
                         .await;
+                    if notional && let Ok(response) = &result {
+                        budget
+                            .lock()
+                            .await
+                            .add_notional(response.cost_usd.unwrap_or(0.0));
+                    }
                     (item, result)
                 }
             })
@@ -1018,9 +1034,8 @@ impl Engine {
         }
 
         // Replace the estimate for the calls that ran with what the agents reported.
-        if notional {
-            budget.lock().await.add_notional(actual_cost);
-        } else {
+        // Notional spend was already recorded call by call, so the cap could see it.
+        if !notional {
             let charged = per_call * (n - failed_count) as f64;
             reconcile_budget(budget, &step.id, actual_cost - charged).await;
         }
@@ -2434,6 +2449,31 @@ step = "synth"
             .map(|s| s.cost_usd)
             .sum();
         assert!((budget.spent_usd - api_cost).abs() < 1e-9);
+    }
+
+    // The $60 run: a cap on notional spend must stop new calls once it is reached.
+    #[tokio::test]
+    async fn notional_cap_skips_the_calls_left_once_it_is_reached() {
+        let wf = workflow("provider = \"claude-code\"\nmax_concurrent = 1");
+        let engine = new_engine(Arc::new(MockLlm), Arc::new(MockSubscriptionAgent));
+        let mut budget = BudgetTracker::new(1.00).with_notional_limit(Some(0.50));
+
+        let result = engine
+            .run(&wf, &HashMap::new(), &mut budget)
+            .await
+            .expect("a capped fan-out keeps the branches it finished");
+
+        let fan = result.step_results.iter().find(|s| s.id == "fan").unwrap();
+        assert!(
+            fan.text().contains("notional budget exceeded"),
+            "{}",
+            fan.text()
+        );
+        assert!(
+            (result.notional_usd - 0.90).abs() < 1e-9,
+            "got {}",
+            result.notional_usd
+        );
     }
 
     // The same reported figure must still be enforced when the agent bills real credits.

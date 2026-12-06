@@ -26,6 +26,11 @@ pub enum FluxError {
     #[error("budget exceeded: spent ${spent:.4} of ${limit:.4} limit")]
     BudgetExceeded { spent: f64, limit: f64 },
 
+    #[error(
+        "notional budget exceeded: ${spent:.4} of ${limit:.4} limit used on the agent CLI's plan"
+    )]
+    NotionalBudgetExceeded { spent: f64, limit: f64 },
+
     #[error("agent error: {0}")]
     Agent(String),
 

@@ -16,8 +16,9 @@ pub const WEB_SEARCH_COST_PER_CALL_USD: f64 = 0.01;
 pub struct BudgetTracker {
     pub limit_usd: f64,
     pub spent_usd: f64,
-    /// Subscription-billed spend, reported for visibility but never enforced.
+    /// Subscription-billed spend. Enforced only when `notional_limit_usd` is set.
     pub notional_usd: f64,
+    pub notional_limit_usd: Option<f64>,
     // While set, add() accumulates cost but never errors.
     emergency: bool,
 }
@@ -28,13 +29,31 @@ impl BudgetTracker {
             limit_usd,
             spent_usd: 0.0,
             notional_usd: 0.0,
+            notional_limit_usd: None,
             emergency: false,
         }
     }
 
-    /// Records spend that isn't real money. Never fails: there is no ceiling to breach.
+    pub fn with_notional_limit(mut self, limit_usd: Option<f64>) -> Self {
+        self.notional_limit_usd = limit_usd;
+        self
+    }
+
+    /// Records spend that isn't real money. Never fails: a call already made cannot be undone,
+    /// so the cap is enforced before the next call instead, by [`Self::check_notional`].
     pub fn add_notional(&mut self, cost: f64) {
         self.notional_usd += cost;
+    }
+
+    /// Errors once notional spend has reached its cap, so the caller does not start another call.
+    pub fn check_notional(&self) -> crate::Result<()> {
+        match self.notional_limit_usd {
+            Some(limit) if self.notional_usd >= limit => Err(FluxError::NotionalBudgetExceeded {
+                spent: self.notional_usd,
+                limit,
+            }),
+            _ => Ok(()),
+        }
     }
 
     pub fn add(&mut self, cost: f64) -> crate::Result<()> {
@@ -134,6 +153,26 @@ mod tests {
 
     // Direct float equality is safe: these inputs are exact in f64.
     const EPS: f64 = 1e-9;
+
+    #[test]
+    fn notional_cap_stops_the_next_call_not_the_one_that_crossed_it() {
+        let mut budget = BudgetTracker::new(1.0).with_notional_limit(Some(2.0));
+        budget.add_notional(1.5);
+        assert!(budget.check_notional().is_ok());
+        budget.add_notional(0.75);
+        assert!(matches!(
+            budget.check_notional(),
+            Err(FluxError::NotionalBudgetExceeded { .. })
+        ));
+        assert_eq!(budget.spent_usd, 0.0);
+    }
+
+    #[test]
+    fn notional_spend_is_uncapped_without_a_limit() {
+        let mut budget = BudgetTracker::new(1.0);
+        budget.add_notional(1_000.0);
+        assert!(budget.check_notional().is_ok());
+    }
 
     #[test]
     fn add_under_limit_succeeds() {

@@ -39,8 +39,8 @@ pub enum Billing {
     /// Metered API credits. Enforced against the workflow's budget ceiling.
     Metered,
     /// Charged to a subscription the CLI is signed in to. The reported cost is what the
-    /// work *would* have cost on the API, so it is tracked for visibility but never
-    /// enforced — a cap on it would abort a run that costs nothing.
+    /// work *would* have cost on the API, so it never counts against `max_usd`; only
+    /// the separate, opt-in `max_notional_usd` caps it.
     Notional,
 }
 
@@ -57,6 +57,9 @@ pub trait AgentProvider: Send + Sync {
 pub struct AgentRequest {
     pub task: String,
     pub timeout_secs: u64,
+    /// The step's declared `tools`, in workflow names (`web_search`, `web_fetch`).
+    /// A provider that can restrict its CLI's tools grants only these; others ignore it.
+    pub tools: Vec<String>,
 }
 
 pub struct AgentResponse {

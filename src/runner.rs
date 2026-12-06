@@ -136,7 +136,8 @@ pub async fn run(args: &RunArgs, registry: Arc<Registry>) -> crate::Result<RunOu
     let ts = unix_seconds();
     let artifact_dir = PathBuf::from(format!(".flux-runs/{ts}"));
     let engine = build_engine(&wf, registry)?.with_checkpoint_dir(artifact_dir.clone());
-    let mut budget = BudgetTracker::new(wf.budget.max_usd);
+    let mut budget =
+        BudgetTracker::new(wf.budget.max_usd).with_notional_limit(wf.budget.max_notional_usd);
 
     let result = engine.run(&wf, &inputs, &mut budget).await;
     if result.is_err() && artifact_dir.exists() {
@@ -206,7 +207,8 @@ pub async fn eval(args: &EvalArgs, registry: Arc<Registry>) -> crate::Result<Eva
         // The builder takes the engine by value and hands it back, so one engine serves every run.
         engine = engine.with_checkpoint_dir(run_dir.clone());
         // A fresh tracker: a run must not inherit what the runs before it spent.
-        let mut budget = BudgetTracker::new(wf.budget.max_usd);
+        let mut budget =
+            BudgetTracker::new(wf.budget.max_usd).with_notional_limit(wf.budget.max_notional_usd);
         let started = Instant::now();
 
         match engine.run(&wf, &inputs, &mut budget).await {
@@ -485,6 +487,9 @@ pub fn explain(path: &Path, registry: &Registry) -> crate::Result<()> {
         println!("Description: {desc}");
     }
     println!("Budget: ${:.2}", wf.budget.max_usd);
+    if let Some(cap) = wf.budget.max_notional_usd {
+        println!("Notional cap: ${cap:.2} (agent CLI plan)");
+    }
     if !wf.inputs.is_empty() {
         println!("Inputs:");
         for (k, v) in &wf.inputs {

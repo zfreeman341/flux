@@ -30,6 +30,7 @@ Only the fenced block is read as the fan-out list, so any commentary outside it 
 [[steps]]
 id = "researcher"
 provider = "claude-code"
+tools = ["web_search", "web_fetch"]
 parallel_over = "planner"
 max_concurrent = 3
 depends_on = ["planner"]
