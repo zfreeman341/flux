@@ -194,16 +194,21 @@ impl AgentProvider for CliAgentProvider {
             debug!(stderr = %stderr.trim(), "agent stderr");
         }
 
+        let stdout = String::from_utf8_lossy(&output.stdout);
         if !output.status.success() {
+            // The claude CLI writes why it failed ("Credit balance is too low") to stdout.
+            let reason = match stderr.trim() {
+                "" => parse_agent_output(&stdout).0,
+                s => s.to_string(),
+            };
             return Err(FluxError::Agent(format!(
                 "'{}' exited with {}: {}",
                 self.binary,
                 output.status,
-                stderr.trim()
+                reason.trim()
             )));
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
         let (text, cost_usd, is_error) = parse_agent_output(&stdout);
 
         // The claude CLI can exit 0 with `is_error: true` (a bad model, an auth
@@ -330,6 +335,25 @@ mod tests {
         // Long enough for the script to have written its marker, had it been left running.
         tokio::time::sleep(Duration::from_millis(700)).await;
         assert!(!marker.exists(), "the timed-out process was left running");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_call_reports_the_reason_the_cli_printed() {
+        let script = r#"echo '{"is_error":true,"result":"Credit balance is too low"}'; exit 1"#;
+        let agent = CliAgentProvider::new("sh", vec!["-c".to_string(), script.to_string()]);
+        let result = agent
+            .run(AgentRequest {
+                task: "ignored".into(),
+                timeout_secs: 5,
+                tools: vec![],
+            })
+            .await;
+        assert!(
+            matches!(&result, Err(FluxError::Agent(m)) if m.contains("Credit balance is too low")),
+            "got {:?}",
+            result.map(|r| r.output)
+        );
     }
 
     #[test]
